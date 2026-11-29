@@ -210,10 +210,10 @@ main() {
     # to a version .env pins, starting one service makes every container again, with that one's
     # swap limit, which the database's start refuses. So the services named are pinned first, and
     # when that or anything else changed the config, every service starts again, each on its own
-    # (start), and only those named are updated.
+    # (start), and only those named are updated. Later podman-compose hashes each service's own.
     write_override
     local service option
-    if [ "$compose_tool" = podman-compose ] && ! built; then
+    if podman_compose_1_0 && ! built; then
       for service in ${only//,/ }; do
         option=EIN_${service^^}
         case $service in
@@ -222,7 +222,7 @@ main() {
         esac
       done
     fi
-    if [ "$compose_tool" != podman-compose ] || [ "$(config_hash)" = "$(running_hash)" ]; then
+    if ! podman_compose_1_0 || [ "$(config_hash)" = "$(running_hash)" ]; then
       for service in ${only//,/ }; do update_one "$service"; done
       core_version_note
       return
@@ -352,9 +352,14 @@ update_one() {
   if [ -n "${EIN_KEEP_CURRENT:-}" ] && [ "$1" != llm ] && [ -n "$ran" ] && [ "$ran" = "$(image_id "$1")" ] &&
     [ "$(running_name "$1")" = "$(image_of "$1")" ]; then
     echo "$1 runs its newest release already${version:+, $version}"
-    # Compose makes it again only when its definition changed; podman-compose 1.0 would make it
-    # again whatever, and its changed definition takes the whole project again (main).
-    [ "$compose_tool" = podman-compose ] || compose up -d --no-deps "$1"
+    # Compose makes it again only when its definition changed, podman-compose with its swap limit
+    # (start); podman-compose 1.0 would make it again whatever, and its changed definition takes
+    # the whole project again (main).
+    if [ "$compose_tool" != podman-compose ]; then
+      compose up -d --no-deps "$1"
+    elif ! podman_compose_1_0; then
+      start "$1"
+    fi
   else
     restart_service "$1"
     came_up "$1" || roll_back "$1" "$ran" "$version"
@@ -456,13 +461,15 @@ recreate() {
 # it (from a dry run), as every compose file here has it. Kept in the container's config, it holds
 # through a restart; a plain `podman compose up -d` that creates a container leaves it out.
 start() {
-  local service mem
+  local service mem verbose=()
+  podman_compose_1_0 || verbose=(--verbose)
   for service in db devices core ems llm supervisor; do
     [[ " $* " == *" $service "* ]] || continue
     case $service in ems | llm | devices | supervisor) local option=EIN_${service^^}; [ "${!option:-0}" = 1 ] || continue ;; esac
-    # The dry run writes its commands to stderr, the services this one needs too: 1.0 ignores --no-deps.
-    mem=$(compose --dry-run up -d --no-deps "$service" 2>&1 |
-      sed -n "/^podman run .* --label com.docker.compose.service=$service /s/.* -m \([^ ]*\) .*/\1/p" | tail -1)
+    # The dry run writes its commands to stderr, the services this one needs too: 1.0 ignores
+    # --no-deps, and runs each container where later ones log creating it, with --verbose alone.
+    mem=$(compose --dry-run "${verbose[@]}" up -d --no-deps "$service" 2>&1 |
+      sed -n "/podman \(run\|create\) .* --label com.docker.compose.service=$service /s/.* -m \([^ ]*\) .*/\1/p" | tail -1)
     if [ -n "$mem" ]; then
       compose --podman-run-args="--memory-swap=$mem" up -d --no-deps "$service"
     else
@@ -708,6 +715,7 @@ pick_engine() {
   case $engine in podman | docker) ;; *) fail "--engine takes podman or docker, not $engine" ;; esac
   command -v "$engine" >/dev/null || fail "EiN here runs under $engine, which is not installed"
   compose_tool=
+  compose_version=
   # Under podman's older network backend, CNI, containers find each other by name only with its
   # dnsname plugin, and EiN finds its database by the name db. A run in the supervisor's image
   # has none of this machine's plugin folders to look in: the run that started it looked.
@@ -841,7 +849,10 @@ pick_compose() {
     fail "'$engine compose' does not run: install podman-compose (or docker-compose) for podman, or the compose plugin for Docker"
   # docker-compose under podman, when it is installed and podman-compose is not: it reaches podman
   # through podman's socket, and builds through it too rather than with a docker command.
-  if [ "$engine" = podman ] && [[ $(podman compose version 2>&1) == *podman-compose* ]]; then compose_tool=podman-compose; fi
+  if [ "$engine" = podman ] && [[ $(podman compose version 2>&1) == *podman-compose* ]]; then
+    compose_tool=podman-compose
+    compose_version=$(podman compose version 2>&1 | sed -n 's/^podman-compose version:* //p')
+  fi
   if [ "$engine" = podman ] && [ "$compose_tool" != podman-compose ]; then
     export COMPOSE_DOCKER_CLI_BUILD=0
     curl -sf -o /dev/null --unix-socket "$(podman info --format '{{.Host.RemoteSocket.Path}}')" http://d/_ping ||
@@ -850,21 +861,26 @@ pick_compose() {
   pick_ein_network
 }
 
+# Whether compose is podman-compose 1.0 or older, which hashes the whole project's config rather
+# than each service's, and knows no pasta.
+podman_compose_1_0() { [ "$compose_tool" = podman-compose ] && [[ $compose_version =~ ^(0\.|1\.0\.) ]]; }
+
 # EiN's network under rootless podman, where a port published on the compose network reaches EiN
 # through rootlessport, from an address of that network, so every client would look like one: pasta,
 # or slirp4netns with its own port handler under podman-compose before 1.1, which knows no pasta.
-# Both keep the client's address. EiN then reaches the database, the media service and the model on
+# Both keep the client's address, but slirp4netns carries about a fifth of a gigabit network to a
+# client on it, and pasta all of it. EiN then reaches the database, the media service and the model on
 # this machine's loopback, where they are published for it (the loopback ports below). Empty under
 # Docker and rootful podman, whose published ports keep the address, and where podman has neither.
 pick_ein_network() {
   ein_network=
   [ "$engine" = podman ] && [ "$(podman info --format '{{.Host.Security.Rootless}}')" = true ] || return 0
-  local version=
-  [ "$compose_tool" != podman-compose ] || version=$(podman compose version 2>&1 | sed -n 's/^podman-compose version:* //p')
-  if [ -n "$(podman info --format '{{.Host.Pasta.Executable}}' 2>/dev/null)" ] && ! [[ $version =~ ^(0\.|1\.0\.) ]]; then
+  if [ -n "$(podman info --format '{{.Host.Pasta.Executable}}' 2>/dev/null)" ] && ! podman_compose_1_0; then
     ein_network=pasta
   elif [ -n "$(podman info --format '{{.Host.Slirp4NetNS.Executable}}' 2>/dev/null)" ]; then
     ein_network=slirp4netns
+    [ -n "$(podman info --format '{{.Host.Pasta.Executable}}' 2>/dev/null)" ] &&
+      echo "EiN is on slirp4netns, which carries about a fifth of a gigabit network to a client on it, since podman-compose $compose_version knows no pasta: podman-compose 1.1 or newer gives it pasta"
   else
     echo "Neither pasta nor slirp4netns is here, so EiN sees every client as one address of its network: install passt, which has pasta"
   fi
@@ -1550,6 +1566,8 @@ write_override() {
       echo "  default: { driver_opts: { isolate: \"true\" } }"
       echo "  db: { driver_opts: { isolate: \"true\" } }"
     fi
+    # podman-compose from 1.1 puts the services in a pod unless told not to, and 1.0 never does.
+    [ "$compose_tool" != podman-compose ] || podman_compose_1_0 || echo "x-podman: { in_pod: false }"
   } >compose.override.yaml
 }
 

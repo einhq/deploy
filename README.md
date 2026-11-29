@@ -143,7 +143,7 @@ is.
 With the supervisor, every `setup.sh` runs in its image, the one run here too: this machine needs the
 engine and its socket alone (setup.sh turns on `podman.socket` under podman), and the services are
 made by the same compose whoever starts the run. The image has podman's remote client with
-podman-compose 1.0.6, and Docker's CLI with its compose.
+podman-compose 1.6.0, and Docker's CLI with its compose.
 
 From another source the images are built here, and there is no supervisor.
 
@@ -190,6 +190,14 @@ EiN's own. Under slirp4netns a proxy on the machine reaches EiN from 10.0.2.2, n
 EiN believes the forwarding headers of 10.0.2.2 too (`TRUSTED_PROXIES`, which takes the addresses
 `.env` names in it besides). When neither is installed, `setup.sh` says so, and
 EiN stays on the compose network: install `passt`, which has pasta.
+
+slirp4netns carries about a fifth of a gigabit network to a client on it: 20–25 MB/s, where pasta
+carries 117. `setup.sh` says so when it gives EiN slirp4netns though pasta is installed. With the
+supervisor every run has podman-compose 1.6.0, its image's; without it, a podman-compose 1.1 or
+newer for your user (`pipx install podman-compose`) takes the place of Ubuntu 24.04's 1.0.6, and
+the next `./setup.sh` moves EiN to pasta. Under pasta a program on the machine that reaches EiN at
+the machine's own network address comes from the router's address instead, so a proxy there points
+at 127.0.0.1, where it comes from loopback and EiN believes it.
 
 The admin account's first password is `INITIAL_ADMIN_PASSWORD` in `.env`, which EiN takes at its
 first start. One chosen at the install, `INITIAL_ADMIN_PASSWORD` in `setup.sh`'s environment, is
