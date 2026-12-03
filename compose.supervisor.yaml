@@ -18,6 +18,7 @@ services:
       SUPERVISOR_KEY: ${SUPERVISOR_KEY}
       SUPERVISOR_IMAGE: ghcr.io/einhq/supervisor:${EIN_SUPERVISOR_VERSION:-unpinned}
       EIN_DEPLOY: ${EIN_DEPLOY}
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-ein}
     mem_limit: 256m
     memswap_limit: 256m
     volumes:

@@ -24,6 +24,9 @@
 #   ./setup.sh --ssh-port N       SSH and SFTP's port (default: 2222, or the next free one)
 #   ./setup.sh --bind ADDRESS     the address they listen on: 0.0.0.0, every one (default), or
 #                                 127.0.0.1, this machine alone, behind an HTTPS proxy of your own
+#   ./setup.sh --name NAME        the installation's name, which names its containers, networks and
+#                                 volumes (default: ein): a second installation on this machine takes
+#                                 another; given to an installation, it renames it
 #   ./setup.sh --backup DIR       back up EiN into a new folder in DIR: the database, the files, the
 #                                 renditions, the modules and .env; --keep N removes all but the newest N
 #   ./setup.sh --restore DIR      put a backup back, the newest in DIR or the one DIR is, and start EiN on it:
@@ -90,7 +93,7 @@ cd "$here"
 
 main() {
   local args=("$@") want_ems= want_llm= want_devices= modules=() source= insecure= db_dir= only= key=${EIN_SOURCE_KEY:-} options=0 unknown=
-  local http_port= ssh_port= bind= want_supervisor= updating= backup_dir= restore_dir= keep=
+  local http_port= ssh_port= bind= want_supervisor= updating= backup_dir= restore_dir= keep= name=
   core_version=
   data_dir= want_engine=
   while [ $# -gt 0 ]; do
@@ -137,6 +140,12 @@ main() {
         bind=$2
         shift
         ;;
+      --name)
+        [ $# -ge 2 ] && valid_name "$2" ||
+          fail "--name takes lower-case letters, digits, - and _, starting with a letter or a digit, such as ein-demo"
+        name=$2
+        shift
+        ;;
       --engine)
         [ $# -ge 2 ] || fail "--engine needs podman or docker"
         want_engine=$2
@@ -176,6 +185,7 @@ main() {
   done
 
   one_at_a_time "${args[@]}"
+  pick_project "$name"
   # A backup and a restore are of the installation as it is: this folder is not updated first.
   if [ -n "$backup_dir$restore_dir" ]; then
     [ -z "$unknown" ] || fail "unknown option $unknown (--help lists them)"
@@ -192,6 +202,8 @@ main() {
     [ "$options" = "$((${data_dir:+1} + ${db_dir:+1} + ${want_engine:+1} + 1))" ] ||
       fail "--restore takes --data, --db-dir and --engine beside it, and no other option"
     restore "$restore_dir" "$db_dir"
+    # The backup's .env names the installation it was.
+    pick_project
   fi
   check_source "$source" "$insecure"
   update_self "$source" "${args[@]}"
@@ -237,6 +249,7 @@ main() {
     kept_data=$(sed -n 's/^EIN_DATA=//p' .env)
     [ -z "$data_dir" ] || [ "$(cd "$data_dir" 2>/dev/null && pwd)" = "$kept_data" ] ||
       fail "--data is chosen at the install, and the data folder here is $kept_data"
+    [ -z "$name" ] || [ "$name" = "$project" ] || rename "$name"
   else
     write_env
   fi
@@ -300,7 +313,7 @@ main() {
     fi
   else
     local recreate=() id
-    [ -z "$("$engine" ps -aq --filter label=com.docker.compose.project=ein)" ] || recreate=(--force-recreate)
+    [ -z "$("$engine" ps -aq --filter "label=com.docker.compose.project=$project")" ] || recreate=(--force-recreate)
     if restoring; then
       id=$(service_container core)
       [ -z "$id" ] || "$engine" stop -t 60 "$id" >/dev/null
@@ -427,7 +440,7 @@ roll_back() {
 }
 
 # The container of a service, its image, and the image it would run now.
-service_container() { "$engine" ps -aq --filter label=com.docker.compose.project=ein --filter "label=com.docker.compose.service=$1" | head -1; }
+service_container() { "$engine" ps -aq --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$1" | head -1; }
 running_image() {
   local id
   id=$(service_container "$1")
@@ -448,7 +461,7 @@ recreate() {
   step "Restarting $*"
   local service ids
   for service in "$@"; do
-    ids=$("$engine" ps -aq --filter label=com.docker.compose.project=ein --filter "label=com.docker.compose.service=$service")
+    ids=$("$engine" ps -aq --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$service")
     [ -z "$ids" ] || { "$engine" stop -t 60 $ids >/dev/null && "$engine" rm $ids >/dev/null; }
   done
   if [ "$compose_tool" = podman-compose ]; then start "$@"; else compose up -d --no-deps "$@"; fi
@@ -492,7 +505,7 @@ modules_report() {
   [ ${#lines[@]} != 0 ] || return 0
   echo "The modules installed:"
   printf '  %s\n' "${lines[@]}"
-  id=$("$engine" ps -q --filter label=com.docker.compose.project=ein --filter label=com.docker.compose.service=core | head -1)
+  id=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
   [ -n "$id" ] || return 0
   # Its log lines are "[time] [level] [component] text", the level coloured.
   "$engine" logs "$id" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g; s/^\[[^]]*\] \[[^]]*\] \[[^]]*\] //' |
@@ -902,7 +915,30 @@ has_dnsname() {
   return 1
 }
 
-compose() { "$engine" compose -p ein "$@"; }
+compose() { "$engine" compose -p "$project" "$@"; }
+
+# The installation's name, the compose project's: COMPOSE_PROJECT_NAME in .env, which --name gives
+# at the install, else ein. Every container, network and volume of the installation carries it, so
+# two installations on one machine each act on their own alone.
+project=ein
+pick_project() {
+  local kept=
+  [ ! -f .env ] || kept=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env | tail -1)
+  if [ -f .env ]; then project=${kept:-ein}; else project=${1:-ein}; fi
+}
+valid_name() { [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,62}$ ]]; }
+
+# The installation renamed: its containers taken down under the name it had, and .env given the new
+# one, under which this run starts them again. The database and the files are folders, which keep no
+# name; a database in the engine's volume would be left behind under the old one, so that is refused.
+rename() {
+  [ -n "$(sed -n 's/^EIN_DB_DIR=//p' .env | tail -1)" ] ||
+    fail "the database is in the volume ${project}_db, which a new name would leave behind: move it to a folder with --db-dir first, then rename"
+  echo "Renaming the installation from $project to $1: its containers stop, and start again under the new name"
+  compose down --remove-orphans
+  set_env COMPOSE_PROJECT_NAME "$1"
+  project=$1
+}
 
 # Whether the compose networks are isolated from one another only when compose.override.yaml says
 # so: under podman's netavark, which otherwise routes between its bridges, so the media service
@@ -915,7 +951,7 @@ isolates_networks() { [ "$engine" = podman ] && [ "$(podman info --format '{{.Ho
 stale_networks() {
   [ "$engine" = podman ] || return 0
   local network
-  for network in ein_default ein_db; do
+  for network in "${project}_default" "${project}_db"; do
     podman network exists "$network" || continue
     if [ "$(podman network inspect --format '{{.DNSEnabled}}' "$network")" = false ] ||
       { isolates_networks && [ "$(podman network inspect --format '{{index .Options "isolate"}}' "$network")" != true ]; }; then
@@ -931,7 +967,7 @@ config_hash() {
 }
 running_hash() {
   local hashes
-  hashes=$("$engine" ps -a --filter label=com.docker.compose.project=ein --format '{{index .Labels "io.podman.compose.config-hash"}}' | sort -u)
+  hashes=$("$engine" ps -a --filter "label=com.docker.compose.project=$project" --format '{{index .Labels "io.podman.compose.config-hash"}}' | sort -u)
   # Containers made from different configs, as after one service was made again alone.
   if [ "$(wc -l <<<"$hashes")" -gt 1 ]; then echo mixed; else echo "$hashes"; fi
 }
@@ -958,7 +994,7 @@ write_env() {
 # EMS_ line was added.$(swap_note)
 
 # The compose project's name, which names its containers, network and volumes.
-COMPOSE_PROJECT_NAME=ein
+COMPOSE_PROJECT_NAME=$project
 
 # This machine's name, which EiN's container takes: EiN shows this machine as the device of that
 # name, with its CPU, memory, disks and temperatures.
@@ -1040,20 +1076,20 @@ EIN_SOURCE_KEY=
 
 # The database's folder, beside your files so a backup of EIN_DATA holds it too. setup.sh --db-dir
 # moves it, such as onto a faster disk than the one the files are on; empty keeps it in the container
-# engine's storage, as the volume ein_db.
+# engine's storage, as the volume <name>_db.
 EIN_DB_DIR=$data/db
 EOF
   chmod 600 .env
   echo "Wrote .env: your files go under $data"
 }
 
-# No database of an earlier install where a new .env's goes, in the volume ein_db or in the folder
+# No database of an earlier install where a new .env's goes, in the volume <name>_db or in the folder
 # named: it has the password of that install's .env, which the new one does not know, and EiN would
 # not get in. The folder belongs to the database's postgres user, which this user cannot read under
 # rootless podman or Docker: one that cannot be read holds a database.
 no_earlier_db() {
-  ! "$engine" volume inspect ein_db >/dev/null 2>&1 ||
-    fail "the database of an earlier install is here, the volume ein_db, and its password was in the .env that is gone. Put that .env back, or remove the database for a new one: $engine volume rm ein_db"
+  ! "$engine" volume inspect "${project}_db" >/dev/null 2>&1 ||
+    fail "the database of an earlier install is here, the volume ${project}_db, and its password was in the .env that is gone. Put that .env back, or remove the database for a new one: $engine volume rm ${project}_db"
   [ ! -d "$1" ] || { [ -r "$1" ] && [ -z "$(ls -A "$1")" ]; } ||
     fail "the database of an earlier install is here, in $1, and its password was in the .env that is gone. Put that .env back, or remove the database for a new one: $(remove_dir_command) $1"
 }
@@ -1345,11 +1381,11 @@ prepare_db_dir() {
   [ -n "${EIN_DB_DIR:-}" ] || return 0
   mkdir -p "$EIN_DB_DIR"
   if db_sh "$EIN_DB_DIR" z '[ -z "$(ls -A /d)" ]'; then
-    if "$engine" volume inspect ein_db >/dev/null 2>&1 && db_sh ein_db ro '[ -e /d/PG_VERSION ]'; then
-      fail "the database is in the volume ein_db, and $EIN_DB_DIR is empty. Move it there first:
+    if "$engine" volume inspect "${project}_db" >/dev/null 2>&1 && db_sh "${project}_db" ro '[ -e /d/PG_VERSION ]'; then
+      fail "the database is in the volume ${project}_db, and $EIN_DB_DIR is empty. Move it there first:
   $engine compose stop db
-  $engine run --rm --user 0 --entrypoint sh -v ein_db:/from:ro -v $EIN_DB_DIR:/to:z $(image_of db) -c 'cp -a /from/. /to/'
-then run ./setup.sh again, and remove the volume once EiN shows your files: $engine volume rm ein_db"
+  $engine run --rm --user 0 --entrypoint sh -v ${project}_db:/from:ro -v $EIN_DB_DIR:/to:z $(image_of db) -c 'cp -a /from/. /to/'
+then run ./setup.sh again, and remove the volume once EiN shows your files: $engine volume rm ${project}_db"
     fi
   elif ! db_sh "$EIN_DB_DIR" z '[ -e /d/PG_VERSION ]'; then
     fail "$EIN_DB_DIR holds files but no database: --db-dir takes an empty folder, or one a database is in"
@@ -1362,7 +1398,7 @@ then run ./setup.sh again, and remove the volume once EiN shows your files: $eng
 # does not use, and the data lived in the container until it was replaced).
 check_db_mount() {
   local id source want=${EIN_DB_DIR:-}
-  id=$("$engine" ps -q --filter label=com.docker.compose.project=ein --filter label=com.docker.compose.service=db | head -1)
+  id=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=db | head -1)
   [ -n "$id" ] || fail "the database did not start: $engine compose logs db"
   source=$("$engine" inspect --format '{{range .Mounts}}{{if eq .Destination "/home/postgres/pgdata/data"}}{{.Source}}{{end}}{{end}}' "$id")
   [ -n "$source" ] || fail "the database's folder is not mounted into its container: $engine inspect $id"
@@ -1378,11 +1414,11 @@ check_db_mount() {
 free_ports() {
   local name port was ours names=(EIN_HTTP_PORT EIN_SSH_PORT)
   if [ "$EIN_DEVICES" = 1 ] &&
-    [ -z "$("$engine" ps -q --filter label=com.docker.compose.project=ein --filter label=com.docker.compose.service=devices)" ]; then
+    [ -z "$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=devices)" ]; then
     names+=(MQTT_PORT STREAMS_PORT)
   fi
   [ -z "$ein_network" ] || names+=("${!loopback_ports[@]}")
-  ours=$("$engine" ps --filter label=com.docker.compose.project=ein --format '{{.Ports}}')
+  ours=$("$engine" ps --filter "label=com.docker.compose.project=$project" --format '{{.Ports}}')
   for name in "${names[@]}"; do
     was=${!name:-${loopback_ports[$name]}}
     port=$was
@@ -1736,9 +1772,19 @@ remove_replaced() {
 # storage is inside its virtual machine).
 free_bytes() { df -B1 --output=avail "$1" 2>/dev/null | tail -1 || true; }
 
+# The address EiN's ports are reached at from this machine: the one EIN_BIND names, or the loopback
+# when they listen on every address.
+ein_address() {
+  case ${EIN_BIND:-0.0.0.0} in
+    0.0.0.0 | ::) echo 127.0.0.1 ;;
+    *:*) echo "[$EIN_BIND]" ;;
+    *) echo "$EIN_BIND" ;;
+  esac
+}
+
 # EiN answers once its database is up and its boot is through; false, saying why, when it does not.
 wait_for_ein() {
-  local url="http://127.0.0.1:$EIN_HTTP_PORT/" id line last= down=0
+  local url="http://$(ein_address):$EIN_HTTP_PORT/" id line last= down=0
   echo "Waiting for EiN to answer at $url; its first start takes a minute or more"
   for i in $(seq 300); do
     if curl -fs -o /dev/null --max-time 5 "$url"; then
@@ -1754,7 +1800,7 @@ wait_for_ein() {
     fi
     # A container that stopped, or that its engine restarts again and again, does not come up by
     # waiting longer.
-    id=$("$engine" ps -aq --filter label=com.docker.compose.project=ein --filter label=com.docker.compose.service=core | head -1)
+    id=$("$engine" ps -aq --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
     if [ -z "$id" ] || [ "$("$engine" inspect --format '{{.State.Running}}' "$id")" != true ]; then
       down=$((down + 1))
     else
@@ -1865,7 +1911,7 @@ backup() {
   mkdir -p "$dir"
   dir=$(cd "$dir" && pwd)
   [[ $dir/ != "$EIN_DATA"/* ]] || fail "the backup goes outside the data folder, $EIN_DATA: $dir is in it"
-  db=$("$engine" ps -q --filter label=com.docker.compose.project=ein --filter label=com.docker.compose.service=db | head -1)
+  db=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=db | head -1)
   [ -n "$db" ] || fail "the database is not running, and a backup dumps it: start EiN first, $engine compose up -d"
   timescale=$(db_query "$db" ein "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")
   # A run cut short leaves its folder, which is no backup.
@@ -1878,7 +1924,7 @@ backup() {
 
   step "Copying the files, while EiN runs"
   copy_backed_up "$EIN_DATA" "$partial" "$base" "${BACKED_UP[*]}"
-  held_core=$("$engine" ps -q --filter label=com.docker.compose.project=ein --filter label=com.docker.compose.service=core | head -1)
+  held_core=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
   held=
   trap release_core EXIT
   if [ -n "$held_core" ]; then
@@ -1986,7 +2032,7 @@ restore() {
     for name in EIN_DATA EIN_DB_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU; do
       ! grep -q "^$name=" .env || kept+=("$(grep -m1 "^$name=" .env)")
     done
-    id=$("$engine" ps -q --filter label=com.docker.compose.project=ein --filter label=com.docker.compose.service=core | head -1)
+    id=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
     [ -z "$id" ] || { echo "Stopping EiN"; "$engine" stop -t 60 "$id" >/dev/null; }
   else
     data=${data_dir:-$here/data}

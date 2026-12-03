@@ -53,6 +53,8 @@ VERSION = '0.1.0'
 SOCKET = '/run/engine.sock'
 PORT = int(os.environ.get('SUPERVISOR_PORT', '8199'))
 DEPLOY = Path(os.environ.get('EIN_DEPLOY', '/ein'))
+# The installation's name, its compose project's, which setup.sh keeps in .env.
+PROJECT = os.environ.get('COMPOSE_PROJECT_NAME', 'ein')
 JOB = 'ein-supervisor-job'
 # The container setup.sh runs itself in when it is run on the machine.
 SETUP = 'ein-setup'
@@ -167,8 +169,8 @@ def running(name):
 
 
 def containers():
-    """The ein project's containers, by service: the newest of each."""
-    filters = urllib.parse.quote(json.dumps({'label': ['com.docker.compose.project=ein']}))
+    """The installation's containers, those of its compose project, by service: the newest of each."""
+    filters = urllib.parse.quote(json.dumps({'label': [f'com.docker.compose.project={PROJECT}']}))
     found = {}
     for each in engine(f'/containers/json?all=true&filters={filters}') or []:
         service = (each.get('Labels') or {}).get('com.docker.compose.service')

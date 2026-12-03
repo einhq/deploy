@@ -32,6 +32,9 @@ any time after:
 ./setup.sh --no-supervisor    # leave the supervisor out (below); --supervisor adds it again
 ./setup.sh --http-port 8081   # the web interface's port; --ssh-port SSH and SFTP's
 ./setup.sh --bind 127.0.0.1   # listen on this machine alone, behind an HTTPS proxy of your own
+./setup.sh --name ein-test    # the installation's name (default ein), which names its containers, networks
+                              # and volumes: a second installation on this machine, in a folder of its own,
+                              # takes another; given to an installation, it renames it
 ```
 
 At the first run only, when it writes `.env`: `--data DIR` names the data folder (default `./data`)
