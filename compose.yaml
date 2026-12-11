@@ -36,7 +36,10 @@ services:
     # vector lookup after a cold start reads its index from disk (ein/core#1077).
     command: [-c, ssl=off, -c, 'shared_preload_libraries=timescaledb,pg_stat_statements,pg_prewarm']
     # Parallel queries exchange rows through shared memory; the 64 MB default fails them under load.
-    shm_size: 1g
+    # A parallel index build takes a segment as large as maintenance_work_mem, which ein/db's
+    # timescaledb-tune sets up to 2 GB: a restore builds each vector index whole, and with 1 GB it
+    # failed ("could not resize shared memory segment", EIN-1616). Memory is taken only while used.
+    shm_size: 3g
     # The folder EIN_DB_DIR names, db under EIN_DATA unless setup.sh --db-dir moved it, which
     # setup.sh gives to the image's postgres user first, as the engine does for a volume. Empty, the
     # volume ein_db in the engine's storage.
