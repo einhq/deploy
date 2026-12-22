@@ -28,6 +28,9 @@
 #   ./setup.sh --ssh-port N       SSH and SFTP's port (default: 2222, or the next free one)
 #   ./setup.sh --bind ADDRESS     the address they listen on: 0.0.0.0, every one (default), or
 #                                 127.0.0.1, this machine alone, behind an HTTPS proxy of your own
+#   ./setup.sh --timezone ZONE    the time zone EiN shows times in and reads a camera's clock in when
+#                                 the picture names none, such as Europe/Stockholm (default: this
+#                                 machine's at the install, which on a server is often UTC)
 #   ./setup.sh --name NAME        the installation's name, which names its containers, networks and
 #                                 volumes (default: ein): a second installation on this machine takes
 #                                 another; given to an installation, it renames it
@@ -97,7 +100,7 @@ cd "$here"
 
 main() {
   local args=("$@") want_ems= want_llm= want_devices= nominatim= modules=() source= insecure= db_dir= only= key=${EIN_SOURCE_KEY:-} options=0 unknown=
-  local http_port= ssh_port= bind= want_supervisor= updating= backup_dir= restore_dir= keep= name=
+  local http_port= ssh_port= bind= timezone= want_supervisor= updating= backup_dir= restore_dir= keep= name=
   core_version=
   data_dir= want_engine=
   while [ $# -gt 0 ]; do
@@ -149,6 +152,12 @@ main() {
         [ $# -ge 2 ] && [[ $2 =~ ^[0-9a-fA-F.:]+$ ]] ||
           fail "--bind takes an address of this machine: 0.0.0.0, every one, or 127.0.0.1, this machine alone"
         bind=$2
+        shift
+        ;;
+      --timezone)
+        [ $# -ge 2 ] && valid_timezone "$2" ||
+          fail "--timezone takes a time zone by its name, such as Europe/Stockholm or America/New_York: timedatectl list-timezones lists them"
+        timezone=$2
         shift
         ;;
       --name)
@@ -267,6 +276,7 @@ main() {
   [ -z "$http_port" ] || set_env EIN_HTTP_PORT "$http_port"
   [ -z "$ssh_port" ] || set_env EIN_SSH_PORT "$ssh_port"
   [ -z "$bind" ] || set_env EIN_BIND "$bind"
+  [ -z "$timezone" ] || set_timezone "$timezone"
   [ -z "$want_ems" ] || set_env EIN_EMS "$want_ems"
   [ -z "$want_llm" ] || set_env EIN_LLM "$want_llm"
   [ -z "$want_devices" ] || set_env EIN_DEVICES "$want_devices"
@@ -343,6 +353,7 @@ main() {
   modules_report
   modules_need
   nominatim_report
+  timezone_report
   core_version_note
 }
 
@@ -1069,7 +1080,10 @@ EIN_DATA=$data
 POSTGRES_PASSWORD=$(secret)
 EMS_KEY=$(secret)
 LLM_KEY=$(secret)
-TZ=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo UTC)
+
+# The time zone EiN shows times in, and reads a camera's clock in when the picture names none: this
+# machine's at the install, unless one was given. setup.sh --timezone changes it.
+TZ=${timezone:-$(machine_timezone)}
 
 $(admin_password "$password")
 
@@ -1167,6 +1181,40 @@ swap_note() {
     "# Under podman-compose, a container that \`podman compose up -d\` makes again has no swap limit," \
     "# which setup.sh gives it: the media service's idle models then go to swap, and a search waits" \
     "# for them. ./setup.sh makes the containers again with it."
+}
+
+# This machine's time zone, by its name.
+machine_timezone() {
+  local zone
+  zone=$(timedatectl show -p Timezone --value 2>/dev/null || true)
+  [ -n "$zone" ] || zone=$(cat /etc/timezone 2>/dev/null || true)
+  echo "${zone:-UTC}"
+}
+
+# A name of the time zone database, looked up where this machine has it.
+valid_timezone() {
+  [[ $1 =~ ^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+)*$ ]] || return 1
+  [ ! -d /usr/share/zoneinfo ] || [ -f "/usr/share/zoneinfo/$1" ]
+}
+
+# The time zone changed in .env, remembering the one it was for timezone_report.
+set_timezone() {
+  timezone_was=$(sed -n 's/^TZ=//p' .env | tail -1)
+  [ "$timezone_was" != "$1" ] || timezone_was=
+  set_env TZ "$1"
+}
+
+# The time zone EiN runs in; on UTC, the zone of a server nobody gave one, how to give it yours; and
+# after a change, how the pictures dated in the zone it was get their times again.
+timezone_report() {
+  case ${TZ:-UTC} in
+    UTC | Etc/UTC | UCT | Etc/UCT | Universal | Etc/Universal | Zulu | Etc/Zulu | GMT | Etc/GMT)
+      echo "EiN runs in the time zone ${TZ:-UTC}: it shows times in it, and a picture whose camera wrote no time zone is sorted as if its clock was on it. If that is not yours, give EiN yours, best before you add pictures: ./setup.sh --timezone Europe/Stockholm"
+      ;;
+    *) echo "EiN runs in the time zone $TZ; ./setup.sh --timezone changes it." ;;
+  esac
+  [ -z "${timezone_was:-}" ] ||
+    echo "It was $timezone_was, and the Archive's pictures keep the times it gave them until you run media-resolve-time in EiN's shell; media-resolve-time --dry-run says how many change."
 }
 
 is_port() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
@@ -1535,7 +1583,7 @@ port_taken() {
 # devices as host-gateway under Docker. The media service reads the cameras' streams from EiN,
 # through ems-files, as it reads the files of its requests.
 write_override() {
-  local service option lines env devices name bind ports written=0 reached=() hosts=() forwards=() files_address files_published=
+  local service option lines env devices name bind ports written=0 reached=() hosts=() forwards=() files_address files_published= page_address=
   local devices_host=devices
   local -A port_in=([db]=5432 [ems]=8181 [llm]=8190 [nominatim]=8080 [supervisor]=8199)
   # The media service reaches the files of its requests at EiN's ems-files port: by EiN's name on
@@ -1549,6 +1597,11 @@ write_override() {
     files_published=1
   elif [ "$EIN_EMS" = 1 ]; then
     files_address=core:${CFG_EMS_FILES_PORT:-2224}
+  fi
+  # It opens EiN's pages at the same host, where EiN's port is the one published, not the 8080 EiN
+  # listens on itself, which on this machine may be another installation's.
+  if [ -n "$files_published" ] && [ -z "${CFG_EMS_PAGE_ADDRESS:-}" ]; then
+    page_address=${files_address%:*}:${EIN_HTTP_PORT:-8080}
   fi
   if [ -n "$ein_network" ]; then
     reached=(db)
@@ -1649,6 +1702,7 @@ write_override() {
             env+=("CFG_DEVICES_STREAMS_KEY: \${STREAMS_PASSWORD}")
           fi
           [ -z "$files_address" ] || [ -n "${CFG_EMS_FILES_ADDRESS:-}" ] || env+=("CFG_EMS_FILES_ADDRESS: $files_address")
+          [ -z "$page_address" ] || env+=("CFG_EMS_PAGE_ADDRESS: $page_address")
           if [ "${EIN_SUPERVISOR:-0}" = 1 ]; then
             env+=("CFG_SUPERVISOR_URL: http://supervisor:$(if [ -n "$ein_network" ]; then loopback_port supervisor; else echo 8199; fi)")
             env+=("CFG_SUPERVISOR_KEY: \${SUPERVISOR_KEY}")

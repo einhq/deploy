@@ -34,6 +34,9 @@ the first install or any time after:
 ./setup.sh --no-supervisor    # leave the supervisor out (below); --supervisor adds it again
 ./setup.sh --http-port 8081   # the web interface's port; --ssh-port SSH and SFTP's
 ./setup.sh --bind 127.0.0.1   # listen on this machine alone, behind an HTTPS proxy of your own
+./setup.sh --timezone Europe/Stockholm
+                              # the time zone EiN shows times in and reads a camera's clock in when the picture
+                              # names none; at the install this machine's, which on a server is often UTC
 ./setup.sh --name ein-test    # the installation's name (default ein), which names its containers, networks
                               # and volumes: a second installation on this machine, in a folder of its own,
                               # takes another; given to an installation, it renames it
@@ -304,7 +307,9 @@ with no capability of its own, which only the setuid `fusermount3` and Chromium'
 (`compose.ems.yaml` names them all), does not reach the database, and of `.env` gets its `EMS_`
 lines and `TZ` alone, which `./setup.sh` names to it. `./setup.sh` writes the address: EiN's name on the
 compose network, or, when EiN has a network of its own under rootless podman, this machine's address
-(`host.containers.internal`), where it publishes `CFG_EMS_FILES_PORT` (2224) on `EIN_BIND`.
+(`host.containers.internal`), where it publishes `CFG_EMS_FILES_PORT` (2224) on `EIN_BIND`. With a
+published port it also writes `CFG_EMS_PAGE_ADDRESS`, where the media service opens EiN's pages for a
+screen: the same host at `EIN_HTTP_PORT`, unless `.env` names one.
 
 EiN uses a media service on another machine instead of `--ems` with three lines in `.env`, examples
 of which are in the file: `CFG_EMS_URL`, its address; `EMS_KEY`, the key of this EiN among its
