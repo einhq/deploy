@@ -8,10 +8,14 @@
 #   ./setup.sh --llm              also the assistant's language model
 #   ./setup.sh --devices          also the Devices module's sidecar: an MQTT broker for its devices,
 #                                 a listener for devices on the network, a restreamer for cameras
+#   ./setup.sh --nominatim europe/sweden  also an address lookup server of your own, OpenStreetMap's
+#                                 Nominatim, with the map of a region of https://download.geofabrik.de
 #   ./setup.sh --module archive   also a module, which EiN installs at its start with the modules it needs
-#   ./setup.sh --no-ems --no-llm  leave an option out again (--no-devices too); its data stays
-#   ./setup.sh --only core        update one service, core, ems, db, llm, devices or supervisor, and
-#                                 restart only it; --only core,db several, one after another
+#   ./setup.sh --no-ems --no-llm  leave an option out again (--no-devices and --no-nominatim too); its
+#                                 data stays
+#   ./setup.sh --only core        update one service, core, ems, db, llm, devices, nominatim or
+#                                 supervisor, and restart only it; --only core,db several, one after
+#                                 another
 #   ./setup.sh --core-version X   update EiN to its release X instead of the newest, as EiN asks when
 #                                 it cannot update from the one here at once: --only core
 #                                 --core-version 0.4.0, then ./setup.sh again for the newest
@@ -92,7 +96,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$here"
 
 main() {
-  local args=("$@") want_ems= want_llm= want_devices= modules=() source= insecure= db_dir= only= key=${EIN_SOURCE_KEY:-} options=0 unknown=
+  local args=("$@") want_ems= want_llm= want_devices= nominatim= modules=() source= insecure= db_dir= only= key=${EIN_SOURCE_KEY:-} options=0 unknown=
   local http_port= ssh_port= bind= want_supervisor= updating= backup_dir= restore_dir= keep= name=
   core_version=
   data_dir= want_engine=
@@ -106,6 +110,13 @@ main() {
       --no-llm) want_llm=0 ;;
       --devices) want_devices=1 ;;
       --no-devices) want_devices=0 ;;
+      --nominatim)
+        [ $# -ge 2 ] && [[ $2 =~ ^[a-z0-9-]+(/[a-z0-9-]+)*$ ]] ||
+          fail "--nominatim takes a region of https://download.geofabrik.de, such as europe/sweden or north-america/us/california"
+        nominatim=$2
+        shift
+        ;;
+      --no-nominatim) nominatim=none ;;
       --module)
         [ $# -ge 2 ] || fail "--module needs a name, such as archive"
         modules+=("$2")
@@ -168,7 +179,7 @@ main() {
         continue
         ;;
       --only)
-        [ $# -ge 2 ] || fail "--only needs a service: core, ems, db, llm, devices or supervisor"
+        [ $# -ge 2 ] || fail "--only needs a service: core, ems, db, llm, devices, nominatim or supervisor"
         only=$2
         shift 2
         continue
@@ -259,6 +270,7 @@ main() {
   [ -z "$want_ems" ] || set_env EIN_EMS "$want_ems"
   [ -z "$want_llm" ] || set_env EIN_LLM "$want_llm"
   [ -z "$want_devices" ] || set_env EIN_DEVICES "$want_devices"
+  [ -z "$nominatim" ] || set_nominatim "$nominatim"
   [ ${#modules[@]} = 0 ] || add_modules "${modules[@]}"
   [ -z "$source" ] || set_source "$source"
   [ -z "$insecure" ] || set_env EIN_SOURCE_INSECURE 1
@@ -307,9 +319,9 @@ main() {
     if restoring; then
       start db
       restore_db
-      start devices core ems llm supervisor
+      start devices core ems llm nominatim supervisor
     else
-      start db devices core ems llm supervisor
+      start db devices core ems llm nominatim supervisor
     fi
   else
     local recreate=() id
@@ -330,6 +342,7 @@ main() {
   [ -n "${EIN_SUPERVISOR_JOB:-}" ] || after_reboot
   modules_report
   modules_need
+  nominatim_report
   core_version_note
 }
 
@@ -346,13 +359,17 @@ update_one() {
       [ "${!option}" = 1 ] || fail "$1 is not installed here: ./setup.sh --$1 adds it"
       [ "$1" = llm ] || fetch ems src/ems
       ;;
+    nominatim)
+      [ "$EIN_NOMINATIM" = 1 ] || fail "nominatim is not installed here: ./setup.sh --nominatim europe/sweden adds it"
+      data_folders
+      ;;
     devices)
       [ "$EIN_DEVICES" = 1 ] || fail "the devices sidecar is not installed here: ./setup.sh --devices adds it"
       devices_secrets
       ! built || fetch module-devices src/module-devices
       ;;
     supervisor) [ "${EIN_SUPERVISOR:-0}" = 1 ] || fail "the supervisor is not installed here: ./setup.sh --supervisor adds it" ;;
-    *) fail "--only takes core, ems, db, llm, devices or supervisor, not $1" ;;
+    *) fail "--only takes core, ems, db, llm, devices, nominatim or supervisor, not $1" ;;
   esac
   step "Getting $1's image"
   local old ran version
@@ -361,8 +378,7 @@ update_one() {
   version=$(pinned "$1")
   build "$1"
   [ "$1" != db ] || prepare_db_dir
-  # The model's image is pinned in its compose file, and its update is that file and its template.
-  if [ -n "${EIN_KEEP_CURRENT:-}" ] && [ "$1" != llm ] && [ -n "$ran" ] && [ "$ran" = "$(image_id "$1")" ] &&
+  if [ -n "${EIN_KEEP_CURRENT:-}" ] && ! named_in_compose "$1" && [ -n "$ran" ] && [ "$ran" = "$(image_id "$1")" ] &&
     [ "$(running_name "$1")" = "$(image_of "$1")" ]; then
     echo "$1 runs its newest release already${version:+, $version}"
     # Compose makes it again only when its definition changed, podman-compose with its swap limit
@@ -382,6 +398,10 @@ update_one() {
   drop_old_names
   remove_replaced $old
 }
+
+# Whether a service's image is another project's, named by digest in its compose file: the model's and
+# Nominatim's. Its update is that file.
+named_in_compose() { [ "$1" = llm ] || [ "$1" = nominatim ]; }
 
 # EiN goes and comes back with the database: podman keeps a container that another requires, so
 # the one that requires it goes first.
@@ -426,7 +446,7 @@ container_up() {
 # was pinned to (version). The update fails, saying so; the new image goes.
 roll_back() {
   local service=$1 ran=$2 version=$3 new id
-  [ -n "$ran" ] && [ "$service" != llm ] || fail "$service did not come up: $engine compose logs $service"
+  [ -n "$ran" ] && ! named_in_compose "$service" || fail "$service did not come up: $engine compose logs $service"
   id=$(service_container "$service")
   [ -z "$id" ] || { echo "Its log:"; "$engine" logs --tail 30 "$id" 2>&1 | sed 's/^/  /'; } >&2
   step "Putting $service back on the image it ran"
@@ -476,9 +496,9 @@ recreate() {
 start() {
   local service mem verbose=()
   podman_compose_1_0 || verbose=(--verbose)
-  for service in db devices core ems llm supervisor; do
+  for service in db devices core ems llm nominatim supervisor; do
     [[ " $* " == *" $service "* ]] || continue
-    case $service in ems | llm | devices | supervisor) local option=EIN_${service^^}; [ "${!option:-0}" = 1 ] || continue ;; esac
+    case $service in ems | llm | devices | nominatim | supervisor) local option=EIN_${service^^}; [ "${!option:-0}" = 1 ] || continue ;; esac
     # The dry run writes its commands to stderr, the services this one needs too: 1.0 ignores
     # --no-deps, and runs each container where later ones log creating it, with --verbose alone.
     mem=$(compose --dry-run "${verbose[@]}" up -d --no-deps "$service" 2>&1 |
@@ -747,7 +767,7 @@ pick_engine() {
 # and an installation from before it gets it with --supervisor. One whose image cannot be had, or
 # whose engine has no socket to give it, goes on without it, and says so.
 supervise() {
-  local want=$1 source=$2 only=$3 kept= from status=0 data db mounts=()
+  local want=$1 source=$2 only=$3 kept= from status=0 data db nominatim_dir mounts=()
   shift 3
   [ -z "${EIN_SUPERVISOR_JOB:-}" ] || return 0
   [ -f .env ] || [ -z "$only" ] || return 0
@@ -777,6 +797,8 @@ supervise() {
   db=$(sed -n 's/^EIN_DB_DIR=//p' .env)
   mounts=(-v "$(sed -n 's/^EIN_SOCKET=//p' .env):/run/engine.sock" -v "$here:$here" -v "$data:$data")
   [ -z "$db" ] || mounts+=(-v "$db:$db")
+  nominatim_dir=$(sed -n 's/^EIN_NOMINATIM_DIR=//p' .env)
+  [ -z "$nominatim_dir" ] || { mkdir -p "$nominatim_dir"; mounts+=(-v "$nominatim_dir:$nominatim_dir"); }
   local user gid
   user=$(sed -n 's/^EIN_SUPERVISOR_USER=//p' .env)
   gid=$(sed -n 's/^EIN_SOCKET_GID=//p' .env)
@@ -899,10 +921,10 @@ pick_ein_network() {
   fi
 }
 
-# The loopback ports EiN reaches the database, the media service, the model and the supervisor on,
-# when it has a network of its own (pick_ein_network): each published on 127.0.0.1 alone, and moved
-# to the next free one like EiN's own ports.
-declare -A loopback_ports=([EIN_DB_PORT]=15432 [EIN_EMS_PORT]=18181 [EIN_LLM_PORT]=18190 [EIN_SUPERVISOR_PORT]=18199)
+# The loopback ports EiN reaches the database, the media service, the model, Nominatim and the
+# supervisor on, when it has a network of its own (pick_ein_network): each published on 127.0.0.1
+# alone, and moved to the next free one like EiN's own ports.
+declare -A loopback_ports=([EIN_DB_PORT]=15432 [EIN_EMS_PORT]=18181 [EIN_LLM_PORT]=18190 [EIN_SUPERVISOR_PORT]=18199 [EIN_NOMINATIM_PORT]=18280)
 
 # A service's loopback port as compose reads it in compose.override.yaml: from .env, or the default.
 loopback_port() { echo "\${EIN_${1^^}_PORT:-${loopback_ports[EIN_${1^^}_PORT]}}"; }
@@ -1021,6 +1043,15 @@ MQTT_DEVICE_PASSWORD=$(secret 12)
 STREAMS_PORT=1984
 STREAMS_PASSWORD=$(secret)
 
+# The address lookup server, Nominatim, with setup.sh --nominatim: the region of
+# https://download.geofabrik.de whose map it has, such as europe/sweden, and the folder its database
+# is in, on a disk with fast random reads if there is one (empty: nominatim under EIN_DATA).
+# NOMINATIM_MEMORY (4g) is its memory limit, about twice the size of the region's extract or more.
+EIN_NOMINATIM=0
+EIN_NOMINATIM_REGION=
+EIN_NOMINATIM_DIR=
+NOMINATIM_PASSWORD=$(secret)
+
 # The supervisor, which installs the media service, the language model and the sidecar when EiN asks,
 # and updates the services: with their modules, and each night at EIN_UPDATE_AT (off: only when
 # asked). setup.sh --supervisor / --no-supervisor sets it; it is for installations from GitHub's einhq.
@@ -1059,6 +1090,13 @@ EIN_SSH_PORT=2222
 # publishes on EIN_BIND.
 # CFG_EMS_URL=http://media.example:18181
 # CFG_EMS_FILES_ADDRESS=ein.example:2224
+
+# Another machine's EiN reaches the address lookup server with EIN_NOMINATIM_BIND set to this
+# machine's address on your network, at EIN_NOMINATIM_PORT (18280), over plain HTTP and without a key:
+# only on a network you trust. That EiN's CFG_NOMINATIM_URL lists its address before the public
+# server's, with a comma between them in its .env.
+# EIN_NOMINATIM_BIND=127.0.0.1
+# CFG_NOMINATIM_URL=http://ein.example:18280,https://nominatim.openstreetmap.org
 
 # A hosted language model instead of --llm: its address (without /v1), key, name and model.
 # CFG_LLM_URL=https://api.openai.com
@@ -1139,12 +1177,13 @@ set_env() {
 unset_env() { sed -i "/^$1=/d" .env; }
 
 # .env as this script's variables, with the options an older .env does not name; this machine's
-# name and the language model's key are written into it.
+# name, the language model's key and Nominatim's password are written into it.
 load_env() {
-  grep -q '^LLM_KEY=.' .env || set_env LLM_KEY "$(secret)"
+  local name
+  for name in LLM_KEY NOMINATIM_PASSWORD; do grep -q "^$name=." .env || set_env "$name" "$(secret)"; done
   # shellcheck disable=SC1091
   set -a && . ./.env && set +a
-  : "${EIN_DEVICES:=0}"
+  : "${EIN_DEVICES:=0}" "${EIN_NOMINATIM:=0}"
   [ -n "${EIN_HOSTNAME:-}" ] || { EIN_HOSTNAME=$(machine_name); set_env EIN_HOSTNAME "$EIN_HOSTNAME"; export EIN_HOSTNAME; }
   [ -n "${EIN_USER:-}" ] || pick_user
 }
@@ -1188,9 +1227,45 @@ data_folders() {
   local folder
   mkdir -p "$EIN_DATA"/{files,old,files-volatile,llm,modules}
   [ "$EIN_DEVICES" != 1 ] || mkdir -p "$EIN_DATA/mqtt"
+  if [ "$EIN_NOMINATIM" = 1 ] && [ ! -d "$(nominatim_dir)" ]; then
+    mkdir -p "$(nominatim_dir)"
+    nominatim_imports=1
+  fi
   chmod 700 "$EIN_DATA"
   [ "$(id -u)" = 0 ] && [ "$EIN_USER" != 0:0 ] || return 0
   for folder in "${OWNED_FOLDERS[@]}"; do [ ! -d "$EIN_DATA/$folder" ] || chown "$EIN_USER" "$EIN_DATA/$folder"; done
+}
+
+# The address lookup server with a region's map, or left out with none. A region Geofabrik has no
+# extract of is refused here, where it is read, rather than in the container's log.
+set_nominatim() {
+  if [ "$1" = none ]; then
+    set_env EIN_NOMINATIM 0
+    return
+  fi
+  curl -fsSIL -o /dev/null --max-time 30 "https://download.geofabrik.de/$1-latest.osm.pbf" ||
+    fail "https://download.geofabrik.de has no extract of $1, or does not answer: its pages name the regions, such as europe/sweden or north-america/us/california"
+  nominatim_was=$(sed -n 's/^EIN_NOMINATIM_REGION=//p' .env)
+  [ "$nominatim_was" != "$1" ] || nominatim_was=
+  set_env EIN_NOMINATIM 1
+  set_env EIN_NOMINATIM_REGION "$1"
+}
+
+# The folder of the database of a region's map, EIN_NOMINATIM_REGION's or the one named: each region is
+# imported into a folder of its own.
+nominatim_dir() {
+  local region=${1:-$EIN_NOMINATIM_REGION}
+  echo "${EIN_NOMINATIM_DIR:-$EIN_DATA/nominatim}/${region//\//-}"
+}
+
+# What Nominatim does after this run, when the folder of its region is new, and the map of the region
+# it had before this run, which it no longer uses.
+nominatim_report() {
+  [ "$EIN_NOMINATIM" = 1 ] || return 0
+  [ -z "${nominatim_imports:-}" ] ||
+    echo "Nominatim imports the map of $EIN_NOMINATIM_REGION now, which takes an hour or more for a country, and EiN's address lookups wait until it is done: $engine compose logs -f nominatim. Another ./setup.sh before then starts the import again."
+  [ -z "${nominatim_was:-}" ] || [ ! -d "$(nominatim_dir "$nominatim_was")" ] ||
+    echo "The map of $nominatim_was is not used any more; remove it with: $(remove_dir_command) $(nominatim_dir "$nominatim_was")"
 }
 
 # This machine's name without its domain.
@@ -1444,12 +1519,12 @@ port_taken() {
 # Under podman every service restarts always: at boot podman-restart.service starts only the
 # containers with that policy, and leaves unless-stopped ones down. Docker's daemon starts those too.
 #
-# With a network of its own (pick_ein_network), EiN finds the database, the media service and the
-# model by their names at this machine's loopback, on the loopback ports, which they are published
-# on: pasta forwards those ports from EiN's loopback to this machine's, and slirp4netns lets EiN
-# reach this machine's loopback, every port of it, at 10.0.2.2. A proxy on this machine reaches EiN
-# from there too under slirp4netns, so EiN believes its forwarding headers (TRUSTED_PROXIES), and
-# those of any proxy .env names in TRUSTED_PROXIES.
+# With a network of its own (pick_ein_network), EiN finds the database, the media service, the model
+# and Nominatim by their names at this machine's loopback, on the loopback ports, which they are
+# published on: pasta forwards those ports from EiN's loopback to this machine's, and slirp4netns
+# lets EiN reach this machine's loopback, every port of it, at 10.0.2.2. A proxy on this machine
+# reaches EiN from there too under slirp4netns, so EiN believes its forwarding headers
+# (TRUSTED_PROXIES), and those of any proxy .env names in TRUSTED_PROXIES.
 #
 # The supervisor (compose.supervisor.yaml) is given the socket's group under Docker, and EiN its
 # address and key.
@@ -1460,9 +1535,9 @@ port_taken() {
 # devices as host-gateway under Docker. The media service reads the cameras' streams from EiN,
 # through ems-files, as it reads the files of its requests.
 write_override() {
-  local service option lines env devices name written=0 reached=() hosts=() forwards=() files_address files_published=
+  local service option lines env devices name bind ports written=0 reached=() hosts=() forwards=() files_address files_published=
   local devices_host=devices
-  local -A port_in=([db]=5432 [ems]=8181 [llm]=8190 [supervisor]=8199)
+  local -A port_in=([db]=5432 [ems]=8181 [llm]=8190 [nominatim]=8080 [supervisor]=8199)
   # The media service reaches the files of its requests at EiN's ems-files port: by EiN's name on
   # the compose network, or, with EiN on a network of its own, at this machine's address, where the
   # port is published. One that .env names, a media service elsewhere, reaches it published too.
@@ -1479,6 +1554,7 @@ write_override() {
     reached=(db)
     [ "$EIN_EMS" != 1 ] || reached+=(ems)
     [ "$EIN_LLM" != 1 ] || reached+=(llm)
+    [ "$EIN_NOMINATIM" != 1 ] || reached+=(nominatim)
     [ "$EIN_DEVICES" != 1 ] || reached+=(devices)
     [ "${EIN_SUPERVISOR:-0}" != 1 ] || reached+=(supervisor)
     for service in "${reached[@]}"; do
@@ -1498,7 +1574,7 @@ write_override() {
     echo "# Written by setup.sh from the options in .env and the container engine; edit those and run"
     echo "# setup.sh again."
     echo "services:"
-    for service in db devices core ems llm supervisor; do
+    for service in db devices core ems llm nominatim supervisor; do
       lines=()
       case $service in
         supervisor)
@@ -1532,6 +1608,11 @@ write_override() {
             [ ${#env[@]} = 0 ] || lines+=("environment:" "${env[@]/#/  }")
           fi
           ;;
+        nominatim)
+          [ "$EIN_NOMINATIM" = 1 ] || continue
+          lines+=("extends: { file: compose.nominatim.yaml, service: nominatim }")
+          lines+=("volumes: [\"$(nominatim_dir):/var/lib/postgresql/16/main:z\"]")
+          ;;
         core)
           ! built || lines+=("image: $(image_of core)" "build: { context: src/core, dockerfile: src/Containerfile }")
           # EiN on the compose network joins the database's too; on a network of its own it reaches
@@ -1554,6 +1635,9 @@ write_override() {
             [ "$EIN_LLM" != 1 ] || [ -n "${CFG_LLM_URL:-}" ] || env+=("CFG_LLM_URL: http://llm:$(loopback_port llm)")
           fi
           [ ${#hosts[@]} = 0 ] || lines+=("extra_hosts: [$(IFS=,; echo "${hosts[*]}")]")
+          # The server of its own first, then the public one for what is outside its region.
+          [ "$EIN_NOMINATIM" != 1 ] || [ -n "${CFG_NOMINATIM_URL:-}" ] ||
+            env+=("CFG_NOMINATIM_URL: \"http://nominatim:$(if [ -n "$ein_network" ]; then loopback_port nominatim; else echo 8080; fi) https://nominatim.openstreetmap.org\"")
           if [ "$EIN_DEVICES" = 1 ] && [ -z "${CFG_DEVICES_MQTT_URL:-}" ]; then
             env+=("CFG_DEVICES_MQTT_URL: mqtt://$devices_host:\${MQTT_PORT:-1883}")
             env+=("CFG_DEVICES_MQTT_USER: ein" "CFG_DEVICES_MQTT_KEY: \${MQTT_EIN_PASSWORD}")
@@ -1575,16 +1659,19 @@ write_override() {
           ;;
         db) ! built || lines+=("image: $(image_of db)" "build: { context: src/db, dockerfile: Containerfile }") ;;
       esac
-      # The media service's port is on loopback for EiN on a network of its own, and on EIN_EMS_BIND
-      # as well for a caller on another machine: 0.0.0.0 is both, and the port cannot be bound on it
-      # and on 127.0.0.1 together. Its callers' keys beside EMS_KEY are in ems.keys.
-      if [ "$service" = ems ] && [ "$EIN_EMS" = 1 ] && { [ -n "$ein_network" ] || [ -n "${EIN_EMS_BIND:-}" ]; }; then
-        ems_ports=()
-        { [ -n "$ein_network" ] || [ "${EIN_EMS_BIND:-}" = 127.0.0.1 ]; } && [ "${EIN_EMS_BIND:-}" != 0.0.0.0 ] &&
-          ems_ports+=("\"127.0.0.1:$(loopback_port ems):8181\"")
-        [ -z "${EIN_EMS_BIND:-}" ] || [ "$EIN_EMS_BIND" = 127.0.0.1 ] ||
-          ems_ports+=("\"\${EIN_EMS_BIND}:$(loopback_port ems):8181\"")
-        lines+=("ports: [$(IFS=,; echo "${ems_ports[*]}")]")
+      # The media service's port and Nominatim's are on loopback for EiN on a network of its own, and
+      # on EIN_EMS_BIND and EIN_NOMINATIM_BIND as well for a caller on another machine: 0.0.0.0 is
+      # both, and a port cannot be bound on it and on 127.0.0.1 together. The media service's callers'
+      # keys beside EMS_KEY are in ems.keys.
+      bind=
+      case $service in ems | nominatim) option=EIN_${service^^}_BIND; bind=${!option:-} ;; esac
+      if [ -n "$bind" ]; then
+        ports=()
+        { [ -n "$ein_network" ] || [ "$bind" = 127.0.0.1 ]; } && [ "$bind" != 0.0.0.0 ] &&
+          ports+=("\"127.0.0.1:$(loopback_port "$service"):${port_in[$service]}\"")
+        [ "$bind" = 127.0.0.1 ] ||
+          ports+=("\"\${EIN_${service^^}_BIND}:$(loopback_port "$service"):${port_in[$service]}\"")
+        lines+=("ports: [$(IFS=,; echo "${ports[*]}")]")
       elif [ -n "$ein_network" ] && [ -n "${port_in[$service]:-}" ]; then
         lines+=("ports: [\"127.0.0.1:$(loopback_port "$service"):${port_in[$service]}\"]")
       fi
@@ -1860,9 +1947,9 @@ after_reboot() {
 
 # The folders of the data folder a backup holds: the originals, the renditions, the originals of an
 # older installation that files links to, and the modules, whose folder is the list of what is
-# installed. The database's folder is in it as a dump; the model is downloaded again, and the rest
-# made again. In files, albums is the Album folders module's, second names for the originals that
-# it makes again, and in modules what an install left half done.
+# installed. The database's folder is in it as a dump; the model is downloaded again, Nominatim's map
+# imported again, and the rest made again. In files, albums is the Album folders module's, second
+# names for the originals that it makes again, and in modules what an install left half done.
 BACKED_UP=(files files-volatile old modules)
 backed_up_rsync() { rsync -a --numeric-ids --exclude=/albums --exclude='/.staging-*' --exclude='/.replaced-*' "$@"; }
 
@@ -2029,7 +2116,7 @@ restore() {
   if [ -f .env ]; then
     [ -z "$data_dir" ] && [ -z "$db_dir" ] ||
       fail "--data and --db-dir are for a new machine: the installation here keeps its folders, $(sed -n 's/^EIN_DATA=//p' .env)"
-    for name in EIN_DATA EIN_DB_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU; do
+    for name in EIN_DATA EIN_DB_DIR EIN_NOMINATIM_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU; do
       ! grep -q "^$name=" .env || kept+=("$(grep -m1 "^$name=" .env)")
     done
     id=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
@@ -2047,7 +2134,7 @@ restore() {
   install -m 600 "$backup/env" .env
   # This machine's own: the user EiN runs as and its name are chosen again where they are new, and
   # the supervisor's socket and user by supervise.
-  for name in EIN_DATA EIN_DB_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU EIN_SOCKET EIN_SOCKET_GID EIN_SUPERVISOR_USER EIN_DEPLOY; do
+  for name in EIN_DATA EIN_DB_DIR EIN_NOMINATIM_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU EIN_SOCKET EIN_SOCKET_GID EIN_SUPERVISOR_USER EIN_DEPLOY; do
     unset_env "$name"
   done
   for name in "${kept[@]}"; do set_env "${name%%=*}" "${name#*=}"; done

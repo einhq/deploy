@@ -390,7 +390,7 @@ def start_job(args, by):
         (folder / 'job.json').write_text(json.dumps(job))
         engine_cli = env.get('EIN_ENGINE') or 'podman'
         mounts = [f"{env['EIN_SOCKET']}:{SOCKET}", f'{DEPLOY}:{DEPLOY}']
-        for folder_path in {env.get('EIN_DATA'), env.get('EIN_DB_DIR')} - {None, ''}:
+        for folder_path in {env.get('EIN_DATA'), env.get('EIN_DB_DIR'), env.get('EIN_NOMINATIM_DIR')} - {None, ''}:
             mounts.append(f'{folder_path}:{folder_path}')
         command = [engine_cli, 'run', '-d', '--rm', '--name', JOB, '--network', 'host', '--uts', 'host', '--security-opt', 'label=disable']
         command += ['--user', env.get('EIN_SUPERVISOR_USER') or '0:0']

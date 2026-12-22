@@ -14,18 +14,20 @@ off the command line: `INITIAL_ADMIN_PASSWORD`, the admin's first password at th
 here when it is not given), and `EIN_SOURCE_KEY` (below).
 
 What is installed is EiN and its database. The media service, the assistant's language model, the
-Devices module's sidecar and the modules are added to it with options, at the first install or
-any time after:
+Devices module's sidecar, an address lookup server and the modules are added to it with options, at
+the first install or any time after:
 
 ```bash
 ./setup.sh --ems              # the media service: every media tool and model, an image of about 30 GB
 ./setup.sh --llm              # the assistant's language model, Qwen3.5-4B in llama.cpp
 ./setup.sh --devices          # the Devices module's sidecar: an MQTT broker for its devices on port 1883,
                               # a listener for devices on the network, a restreamer for cameras
+./setup.sh --nominatim europe/sweden
+                              # an address lookup server of your own, Nominatim, with the map of a region
 ./setup.sh --module archive   # a module, which EiN installs at its start with the modules it needs (archive needs ems)
 ./setup.sh                    # update: this folder and the newest releases, pulled and restarted
-./setup.sh --only core        # update one service, core, ems, db, llm, devices or supervisor, and restart
-                              # only it; --only core,db several
+./setup.sh --only core        # update one service, core, ems, db, llm, devices, nominatim or supervisor,
+                              # and restart only it; --only core,db several
 ./setup.sh --only core --core-version 0.4.0
                               # EiN's release 0.4.0 instead of the newest, as EiN asks when it cannot update
                               # from the one here at once; ./setup.sh again then takes it to the newest
@@ -41,8 +43,8 @@ At the first run only, when it writes `.env`: `--data DIR` names the data folder
 and `--engine podman|docker` the container engine.
 
 The installer passes the same options on: `curl … | bash -s -- --ems --module archive`. An option
-chosen once is kept in `.env`; `--no-ems`, `--no-llm` and `--no-devices` leave one out again, and
-its data stays.
+chosen once is kept in `.env`; `--no-ems`, `--no-llm`, `--no-devices` and `--no-nominatim` leave one
+out again, and its data stays.
 `./setup.sh --help` lists everything.
 
 ```
@@ -50,6 +52,7 @@ compose.yaml            EiN and PostgreSQL: the base every install runs
 compose.ems.yaml        the media service, which --ems adds
 compose.llm.yaml        the language model, which --llm adds
 compose.devices.yaml    the Devices module's sidecar, which --devices adds
+compose.nominatim.yaml  the address lookup server, which --nominatim adds
 compose.supervisor.yaml the supervisor, which an installation from GitHub's einhq has
 supervisor/             the supervisor's image: its server, supervisor.py, and what setup.sh needs to run in it
 setup.sh                updates this folder, writes .env and compose.override.yaml, pulls or builds the images, starts
@@ -78,7 +81,8 @@ call for. GitHub builds each release once, from its tag, and never again: EiN's 
 the media service's as `ghcr.io/einhq/ems`, the sidecar's as `ghcr.io/einhq/devices` and the
 supervisor's as `ghcr.io/einhq/supervisor`, each saying its version in the `eu.einhq.version`
 label. There is no `:main`: a version names one image. From another source they are built here
-instead (below). The model's is llama.cpp's own, named by digest in `compose.llm.yaml`.
+instead (below). The model's is llama.cpp's own, named by digest in `compose.llm.yaml`, and the
+address lookup server's mediagis/nominatim, named in `compose.nominatim.yaml`.
 
 `.env` pins the release each service runs: `EIN_CORE_VERSION`, `EIN_DB_VERSION`,
 `EIN_EMS_VERSION`, `EIN_DEVICES_VERSION` and `EIN_SUPERVISOR_VERSION`, which the compose files
@@ -103,8 +107,8 @@ A backup is a folder named by the time it began, such as `2026-11-26-033000`, be
 points at the newest: the database as a dump (`ein.dump`), `.env` and `ems.keys` (`env`), and of the
 data folder `files`, `files-volatile` (the renditions), `old` and `modules`. A file the backup
 before holds unchanged is a hard link to it there, so a backup takes the room of what changed while
-each is whole on its own; `--keep N` removes all but the newest N. The model, `src/` and
-`compose.override.yaml` are made again, and with the Album folders module its folders in
+each is whole on its own; `--keep N` removes all but the newest N. The model, Nominatim's map,
+`src/` and `compose.override.yaml` are made again, and with the Album folders module its folders in
 `files/albums`. It needs `rsync`, and it backs up a running EiN: the files are copied while EiN runs,
 then EiN is paused while what changed is copied and the dump takes its snapshot, which is as long
 as rsync takes to look through the files again (seconds for a family's archive, minutes for a
@@ -170,7 +174,7 @@ podman compose down             # stop; `up -d` starts again
 Port 8080 is the web interface and 2222 SSH and SFTP, on every address of the machine; when
 something else on the machine has one, `setup.sh` takes the next free port and says so. Set
 `EIN_BIND=127.0.0.1` in `.env` to keep them to the machine behind an HTTPS proxy of your own. The
-database, the media service and the model are reached only by EiN, on the compose network; the
+database, the media service, the model and Nominatim are reached only by EiN, on the compose network; the
 database is on a network of its own beside it, which EiN alone joins, isolated from the other. Each
 wants a secret `setup.sh` made in `.env`: the database `POSTGRES_PASSWORD`, the media service
 `EMS_KEY`, and the model `LLM_KEY`, which each run of `setup.sh` adds to a `.env` that lacks it.
@@ -186,10 +190,10 @@ either.
 Under rootless podman a port published on the compose network reaches EiN from an address of that
 network, so EiN would see every client as that one address. There EiN gets a network of its own
 instead, which keeps each client's address: pasta, or slirp4netns with its own port handler under
-podman-compose before 1.1, which knows no pasta. It then reaches the database, the media service and
-the model on the machine's loopback, where they are published on 127.0.0.1 alone: `EIN_DB_PORT`
-(15432), `EIN_EMS_PORT` (18181) and `EIN_LLM_PORT` (18190), each moved to the next free port like
-EiN's own. Under slirp4netns a proxy on the machine reaches EiN from 10.0.2.2, not from loopback, so
+podman-compose before 1.1, which knows no pasta. It then reaches the database, the media service, the
+model and Nominatim on the machine's loopback, where they are published on 127.0.0.1 alone:
+`EIN_DB_PORT` (15432), `EIN_EMS_PORT` (18181), `EIN_LLM_PORT` (18190) and `EIN_NOMINATIM_PORT`
+(18280), each moved to the next free port like EiN's own. Under slirp4netns a proxy on the machine reaches EiN from 10.0.2.2, not from loopback, so
 EiN believes the forwarding headers of 10.0.2.2 too (`TRUSTED_PROXIES`, which takes the addresses
 `.env` names in it besides). When neither is installed, `setup.sh` says so, and
 EiN stays on the compose network: install `passt`, which has pasta.
@@ -340,6 +344,48 @@ cannot change its config, and it runs as a user of its own. Keep these ports off
 
 Under Docker and rootful podman, EiN reaches the sidecar at this machine's address on the compose
 network, so it needs `EIN_BIND` to be `0.0.0.0`; `setup.sh` says so when it is not.
+
+## Addresses from a server of your own
+
+EiN asks OpenStreetMap's Nominatim for the street address of each picture's position. The public
+server answers one question a second, and blocks an installation that asks it for a large archive's
+worth. `--nominatim` runs one here, with the map of one region of
+[Geofabrik's](https://download.geofabrik.de): a country, or a part of one, by its path there, such as
+`europe/sweden` or `north-america/us/california`.
+
+```bash
+./setup.sh --nominatim europe/sweden
+```
+
+EiN then asks it first, without a pause between questions, and the public server only about a place
+it has no address for, such as a picture from a journey abroad, and for a place by its name alone.
+`setup.sh` tells EiN so in `CFG_NOMINATIM_URL`, unless `.env` or Settings → System names servers of
+its own.
+
+At its first start it fetches the region's extract and imports it, which takes an hour or more for a
+country, and it answers once that is done; `podman compose logs -f nominatim` shows how far it is. EiN's
+lookups wait until then, and no picture fails for it. An import cut short starts again from the
+beginning, and one that fails is tried again after six hours. The import needs memory for about twice
+the extract, whose size Geofabrik's page gives: `NOMINATIM_MEMORY` in `.env` (`4g`) is the limit,
+enough for an extract of up to 1.5 GB. It uses two processor threads, or `NOMINATIM_THREADS`. Sweden,
+an extract of 1.1 GB, took 47 minutes on six threads of a desktop machine with an NVMe disk, 2 GB of
+memory and 20 GB of disk, of which 5 GB stayed; it then answers about 100 questions a second.
+
+Its database is a folder for each region, `nominatim/europe-sweden` in the data folder.
+`EIN_NOMINATIM_DIR` in `.env` names another folder than `nominatim` for them: on a machine whose
+large disk is a spinning one, a folder on the SSD, as for the database above. The map stays as it was
+imported. For a newer one, stop the service, remove its region's folder and run setup.sh again:
+
+```bash
+podman compose stop nominatim
+podman unshare rm -r data/nominatim/europe-sweden   # under Docker: sudo rm -r
+./setup.sh --only nominatim
+```
+
+An EiN on another machine uses it when `.env` here sets `EIN_NOMINATIM_BIND` to this machine's address
+on your network, where it is published at `EIN_NOMINATIM_PORT` (18280), and that EiN's **Address lookup
+servers** setting lists `http://<this machine>:18280 https://nominatim.openstreetmap.org`. It answers
+anyone who reaches it, over plain HTTP, so only on a network you trust.
 
 ## The graphics card
 

@@ -1,0 +1,58 @@
+# An address lookup server, OpenStreetMap's Nominatim with one region's map, as an option:
+# setup.sh --nominatim europe/sweden names it in compose.override.yaml, which mounts its database's
+# folder. EiN asks it where its pictures were taken before the public server
+# (CFG_NOMINATIM_URL), which answers one question a second and blocks an installation that asks too
+# much; the points it has no address for, abroad, go to the public one.
+#
+# At its first start it fetches the region's extract from Geofabrik and imports it, and it answers
+# once that is done: until then EiN's lookups wait for it. The import runs from the beginning again
+# when it is cut short, by an update or a reboot, and one that fails is tried again after six hours
+# rather than at once, so that a machine too small for its region does not fetch the extract over
+# and over. Its log says where it is.
+#
+# The map stays as it was imported (FREEZE), without the half of the database that updates need.
+# Emptying its folder imports the newest.
+#
+# PostgreSQL runs inside it, sized here for a country of a few gigabytes. The import needs the most
+# memory, about twice the extract's size: NOMINATIM_MEMORY raises the limit for a large region.
+#
+# The image is pinned by digest: its database is kept in the layout of its PostgreSQL major and its
+# Nominatim, so another version may need `nominatim admin --migrate` or a new import. It starts as
+# root, to give the database's folder to its user postgres, and runs PostgreSQL and Nominatim as
+# users of their own, for which the capabilities below are. It is not on the database's network.
+services:
+  nominatim:
+    image: ${NOMINATIM_IMAGE:-docker.io/mediagis/nominatim:5.3.3@sha256:168c30e20fbba0c2e8199fca7a8aa2640e8cc1a62f8b05b1958897796fdb38f1}
+    restart: unless-stopped
+    stop_grace_period: 60s
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID]
+    security_opt: [no-new-privileges]
+    environment:
+      PBF_URL: https://download.geofabrik.de/${EIN_NOMINATIM_REGION:-europe/sweden}-latest.osm.pbf
+      FREEZE: 'true'
+      NOMINATIM_PASSWORD: ${NOMINATIM_PASSWORD:?run setup.sh, which writes .env}
+      THREADS: ${NOMINATIM_THREADS:-2}
+      GUNICORN_WORKERS: '2'
+      POSTGRES_SHARED_BUFFERS: 512MB
+      POSTGRES_MAINTENANCE_WORK_MEM: 1GB
+      POSTGRES_AUTOVACUUM_WORK_MEM: 256MB
+      POSTGRES_EFFECTIVE_CACHE_SIZE: 2GB
+    # A parallel index build takes a segment as large as PostgreSQL's maintenance_work_mem.
+    shm_size: 1g
+    mem_limit: ${NOMINATIM_MEMORY:-4g}
+    memswap_limit: ${NOMINATIM_MEMORY:-4g}
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+          /app/start.sh &
+          pid=$$!
+          trap 'kill -TERM $$pid; wait $$pid; exit 0' TERM INT
+          wait $$pid
+          [ ! -f /var/lib/postgresql/16/main/import-finished ] || exit 1
+          echo "nominatim: the import failed, the log above says why; it is tried again in 6 hours"
+          sleep 21600 &
+          pid=$$!
+          wait $$pid
+          exit 1
