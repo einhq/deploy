@@ -135,16 +135,18 @@ An installation from GitHub's `einhq` has the supervisor, unless `--no-superviso
 one container that holds the container engine's socket, which EiN never gets: Docker's socket is
 root on the machine, and rootless podman's the whole account, while EiN faces the network and runs
 its modules' code. EiN asks it, on the compose network with `SUPERVISOR_KEY`, for a fixed set of
-services by name: to install the media service, the language model or the sidecar, to update any
-service, or how each stands. Settings → Modules in EiN shows them, and `supervisor status`,
+services by name: to install the media service, the language model, the sidecar or the address lookup
+server with a region's map, to update any service, or how each stands. Settings → Modules in EiN shows them, and `supervisor status`,
 `supervisor install` and `supervisor update` in EiN's shell do the same.
 
 It does each as a job, `setup.sh` with the options for it, run in a container of its own image
 (`supervisor/`, `ghcr.io/einhq/supervisor`) with this folder and the data folder mounted at their
 own paths, which goes on while the supervisor is made again; its output is in `supervisor/` in the
 data folder. Once an hour it reads which releases GitHub's registry has, and says of each service
-the newer release an update would install, when there is one; the model has one when
-`compose.llm.yaml` names another image than it runs. Unasked, it updates the media service or the
+the newer release an update would install, when there is one; the model and the address lookup server
+have one when `compose.llm.yaml` or `compose.nominatim.yaml` names another image than they run. A
+region is checked before the job starts: Geofabrik has its map, and twice the map's file fits in
+`NOMINATIM_MEMORY`. Unasked, it updates the media service or the
 sidecar within a minute of a module asking for a version it does not run, another line or a newer
 patch (`^0.4.6` while it runs 0.4.4), and each night at `EIN_UPDATE_AT` (04:00; `off` for never)
 every service that has an update. Its updates leave a service that runs its newest release as it
@@ -219,7 +221,11 @@ daemon starts it when Docker is enabled at boot. Under podman, `podman-restart.s
 and only containers whose policy is `restart: always`, which `compose.override.yaml` gives every
 service there. `setup.sh` enables that unit; under rootless podman it is a user unit, which runs at
 boot only for a user who lingers, and `setup.sh` enables lingering too when the system lets it, or
-names the command that does (`sudo loginctl enable-linger $USER`). A container stopped with
+names the command that does (`sudo loginctl enable-linger $USER`). Podman's bridge networks keep the
+machine's address as it was when their first container started, so under rootless podman `setup.sh`
+has the unit wait at boot for a default route, for a minute at most
+(`~/.config/systemd/user/podman-restart.service.d/ein.conf`): started without an address, the media
+service cannot reach EiN's files at `host.containers.internal`. A container stopped with
 `podman compose stop` starts again at the next boot; `podman compose down` removes it, and it stays
 down.
 

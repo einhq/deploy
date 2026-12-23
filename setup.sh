@@ -256,6 +256,7 @@ main() {
     fi
     if ! podman_compose_1_0 || [ "$(config_hash)" = "$(running_hash)" ]; then
       for service in ${only//,/ }; do update_one "$service"; done
+      [ -n "${EIN_SUPERVISOR_JOB:-}" ] || after_reboot
       core_version_note
       return
     fi
@@ -1964,6 +1965,26 @@ wait_for_ein() {
   return 1
 }
 
+# Has podman-restart.service wait at boot for a way out of the machine, a minute at most, before it
+# starts the containers. Rootless podman's bridge networks share one pasta, which takes the
+# machine's address as it is when the first container on them starts, and keeps to that: started
+# before there is one, host.containers.internal leads nowhere, so the media service reads no file of
+# EiN's, and a port bound to the machine's address cannot be opened. The unit is the user's, which
+# systemd cannot order after the system's network-online.target.
+wait_for_network() {
+  local file=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/podman-restart.service.d/ein.conf want
+  want="# Written by EiN's setup.sh: the containers start once the machine has its network address.
+[Service]
+ExecStartPre=/bin/sh -c 'for i in \$\$(seq 60); do ip -4 route show default | grep -q . && exit 0; sleep 1; done; echo \"no network address after a minute, starting without one\" >&2'"
+  [ "$(cat "$file" 2>/dev/null)" != "$want" ] || return 0
+  if mkdir -p "${file%/*}" 2>/dev/null && echo "$want" 2>/dev/null >"$file"; then
+    systemctl --user daemon-reload 2>/dev/null || true
+    echo "podman-restart.service waits at boot until the machine has its network address"
+  else
+    echo "podman-restart.service does not wait at boot for the machine's network address: $file could not be written" >&2
+  fi
+}
+
 # Whether EiN starts again when the machine does, made so where this user may, and what it takes
 # where not. Docker's daemon starts EiN when it starts itself. Under podman, podman-restart.service
 # does; rootless, it is a user unit, which runs at boot only for a user who lingers.
@@ -1989,6 +2010,7 @@ after_reboot() {
         todo+=("sudo loginctl enable-linger $user")
       fi
     fi
+    [ "$(id -u)" = 0 ] || ! systemctl --user is-enabled --quiet podman-restart.service 2>/dev/null || wait_for_network
   fi
   if [ ${#todo[@]} = 0 ]; then
     echo "EiN starts again when the machine does."

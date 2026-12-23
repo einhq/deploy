@@ -8,8 +8,10 @@ three things, of a fixed set of services:
   GET  /v0/status            each service: whether it is installed, its container, its image, the
                              release it runs and the newer one an update would install; what the
                              modules ask for; the job
-  POST /v0/install/<name>    install the media service (ems), the language model (llm) or the
-                             devices sidecar (devices): `setup.sh --<name>`
+  POST /v0/install/<name>    install the media service (ems), the language model (llm), the devices
+                             sidecar (devices): `setup.sh --<name>`, or the address lookup server
+                             (nominatim) with the map of {"region": "europe/sweden"}:
+                             `setup.sh --nominatim <region>`
   POST /v0/update            update now, {"services": [...]} or every one with a newer release:
                              `setup.sh --only <names>`, which rolls a service back to the version it
                              ran when the new one does not come up
@@ -24,7 +26,8 @@ Each service runs a release, an image GitHub builds once for it, at the version 
 has, and a service has an update when a newer one is there than the one it runs: the newest of the
 line its modules ask for (mod.json's services, `"ems": "^0.4.4"`: 0.4.4 or a newer 0.4) for the media
 service and the sidecar, the newest of all for EiN and the database, and deploy's newest release for
-the supervisor. The language model has one when compose.llm.yaml names another image than it runs.
+the supervisor. The language model and the address lookup server, whose images are other projects',
+have one when compose.llm.yaml or compose.nominatim.yaml names another image than they run.
 
 Without being asked, once a minute: a service whose version its modules no longer take, another line
 or an older patch than one asks for, is updated, and every service with an update is at
@@ -44,6 +47,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,9 +66,11 @@ LOG_LINES = 200
 
 # The services, in the order an update takes them: the supervisor last, since the job makes it
 # again. The optional ones are installed on request; core, db and the supervisor always are. Each
-# but the model is an einhq image with releases.
-ORDER = ['db', 'core', 'ems', 'devices', 'llm', 'supervisor']
-OPTIONAL = {'ems', 'llm', 'devices'}
+# is an einhq image with releases, but the model and the address lookup server, whose images their
+# compose files name.
+ORDER = ['db', 'core', 'ems', 'devices', 'llm', 'nominatim', 'supervisor']
+OPTIONAL = {'ems', 'llm', 'devices', 'nominatim'}
+NAMED_IN_COMPOSE = {'llm', 'nominatim'}
 RELEASED = ['db', 'core', 'ems', 'devices', 'supervisor']
 TITLES = {
     'core': 'EiN',
@@ -72,19 +78,72 @@ TITLES = {
     'ems': 'the media service',
     'llm': 'the language model',
     'devices': 'the devices sidecar',
+    'nominatim': 'the address lookup server',
     'supervisor': 'the supervisor',
 }
 SIZES = {
     'ems': 'an image of about 30 GB',
     'llm': 'an image of about 3 GB, and a model of about 5 GB fetched into the data folder at its first start',
     'devices': 'an image of about 100 MB',
+    'nominatim': 'an image of about 1 GB and the map of the region (1.1 GB for Sweden)',
 }
+
+# Where the address lookup server's maps come from, a file a region.
+GEOFABRIK = 'https://download.geofabrik.de'
+REGION = re.compile(r'[a-z0-9-]+(/[a-z0-9-]+)*')
+REGION_NOTE = (
+    "It imports the map when it starts, an hour or more for a country and longer for a larger region, and needs memory for about twice the map's file "
+    'meanwhile. Address lookups wait until it is done, and installing another service before then starts the import again.'
+)
 
 
 def memory(limit):
     """A compose memory limit as people write it: `16g` → `16 GB`."""
     match = re.match(r'^(\d+(?:\.\d+)?)\s*([kmgt])b?$', limit.strip().lower())
     return f'{match.group(1)} {match.group(2).upper()}B' if match else limit
+
+
+def nominatim_memory(env):
+    return env.get('NOMINATIM_MEMORY') or '4g'
+
+
+def size_in_bytes(limit):
+    """A compose memory limit in bytes, or None for one written some other way."""
+    match = re.match(r'^(\d+(?:\.\d+)?)\s*([kmgt]?)b?$', limit.strip().lower())
+    return float(match.group(1)) * 1024 ** ' kmgt'.index(match.group(2) or ' ') if match else None
+
+
+def region_problem(region, env):
+    """Why the address lookup server cannot have this region's map, or None when it can: Geofabrik has
+    it, and its import, about twice the file, fits the server's memory limit."""
+    if not isinstance(region, str) or not REGION.fullmatch(region):
+        return f'the address lookup server takes a region of {GEOFABRIK}, such as europe/sweden or north-america/us/california'
+    request = urllib.request.Request(f'{GEOFABRIK}/{region}-latest.osm.pbf', method='HEAD')
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            size = int(response.headers.get('Content-Length') or 0)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return f'{GEOFABRIK} has no map of {region}: its pages name the regions, such as europe/sweden or north-america/us/california'
+        return f'{GEOFABRIK} answered {error.code} for the map of {region}'
+    except (OSError, http.client.HTTPException) as error:
+        return f'{GEOFABRIK} does not answer: {error}'
+    limit = size_in_bytes(nominatim_memory(env))
+    if limit and size * 2 > limit:
+        return (
+            f"the map of {region} is {size / 1e9:.1f} GB, and importing it needs about {size * 2 / 1e9:.0f} GB of memory where the server may use "
+            f'{memory(nominatim_memory(env))}: choose a smaller region, or raise NOMINATIM_MEMORY in {DEPLOY}/.env on the machine'
+        )
+    return None
+
+
+def nominatim_answers():
+    """Whether the address lookup server answers, which it does once its map is imported."""
+    try:
+        with urllib.request.urlopen('http://nominatim:8080/status', timeout=2):
+            return True
+    except (OSError, http.client.HTTPException):
+        return False
 
 
 def gives(name, env):
@@ -97,6 +156,8 @@ def gives(name, env):
         ]
     if name == 'llm':
         return card + [f"up to {memory(env.get('LLM_MEMORY') or '10g')} of memory"]
+    if name == 'nominatim':
+        return [f'up to {memory(nominatim_memory(env))} of memory']
     if name == 'devices':
         ports = ', '.join(env.get(key) or default for key, default in (('MQTT_PORT', '1883'), ('STREAMS_PORT', '1984')))
         return [
@@ -191,6 +252,10 @@ def describe(name, env, listed, wanted):
         service['size'] = SIZES[name]
     if name in wanted:
         service['wanted'] = wanted[name]
+    if name == 'nominatim':
+        service['region'] = {'example': 'europe/sweden', 'source': GEOFABRIK, 'note': REGION_NOTE}
+        if env.get('EIN_NOMINATIM_REGION'):
+            service['region']['name'] = env['EIN_NOMINATIM_REGION']
     container = listed.get(name)
     if not container:
         return service
@@ -202,6 +267,8 @@ def describe(name, env, listed, wanted):
     if health:
         service['health'] = health
     service['since'] = state.get('StartedAt')
+    if name == 'nominatim' and service['installed'] and service['state'] == 'running' and not nominatim_answers():
+        service['note'] = f"Not answering yet: its first start imports the map of {env.get('EIN_NOMINATIM_REGION')}, and its log on the machine says how far it is"
     service['image'] = (inspected.get('Config') or {}).get('Image') or container.get('Image')
     image = engine(f"/images/{urllib.parse.quote(inspected.get('Image') or container.get('ImageID') or '', safe='')}/json") or {}
     labels = (image.get('Config') or {}).get('Labels') or {}
@@ -294,23 +361,32 @@ def newest(name, wanted):
     return versions[-1] if versions else None
 
 
-def llm_image(env):
-    """The model's image compose would start: LLM_IMAGE in .env, or compose.llm.yaml's own."""
-    if env.get('LLM_IMAGE'):
-        return env['LLM_IMAGE']
+def compose_image(name, env):
+    """The image compose would start of a service whose compose file names it: LLM_IMAGE or
+    NOMINATIM_IMAGE in .env, or the file's own."""
+    variable = f'{name.upper()}_IMAGE'
+    if env.get(variable):
+        return env[variable]
     try:
-        match = re.search(r'^\s*image:\s*\$\{LLM_IMAGE:-([^}]+)\}', (DEPLOY / 'compose.llm.yaml').read_text(), re.M)
+        match = re.search(rf'^\s*image:\s*\$\{{{variable}:-([^}}]+)\}}', (DEPLOY / f'compose.{name}.yaml').read_text(), re.M)
     except OSError:
         return None
     return match.group(1) if match else None
 
 
+def same_image(one, other):
+    """Whether two names are one image. Of a name with a tag and a digest podman keeps the digest
+    alone, so two digests are compared without what is before them."""
+    digests = [name.partition('@')[2] for name in (one, other)]
+    return digests[0] == digests[1] if all(digests) else one == other
+
+
 def available(name, env, version, image, wanted):
     """What an update of a service would install that it does not run: {version, image} for a newer
-    release, {image} for the model's other image; None when it runs the newest."""
-    if name == 'llm':
-        named = llm_image(env)
-        return {'image': named} if named and named != image else None
+    release, {image} for the other image a compose file names; None when it runs the newest."""
+    if name in NAMED_IN_COMPOSE:
+        named = compose_image(name, env)
+        return {'image': named} if named and not same_image(named, image or '') else None
     if name not in RELEASED:
         return None
     candidate = newest(name, wanted)
@@ -570,7 +646,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.answer(400, {'error': f"{name} is not a service EiN installs: {', '.join(sorted(OPTIONAL))} are"})
                 if installed(name, env):
                     return self.answer(409, {'error': f'{TITLES[name]} is installed already'})
-                return self.answer(202, {'job': start_job([f'--{name}'], by)})
+                if name != 'nominatim':
+                    return self.answer(202, {'job': start_job([f'--{name}'], by)})
+                region = body.get('region')
+                problem = region_problem(region, env)
+                if problem:
+                    return self.answer(400, {'error': problem})
+                return self.answer(202, {'job': start_job(['--nominatim', region], by)})
             if self.path == '/v0/update':
                 names = body.get('services') or updatable(env)
                 if not names:
