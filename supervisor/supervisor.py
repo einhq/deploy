@@ -1,17 +1,20 @@
-"""EiN's supervisor: installs and updates the services beside EiN, which EiN asks for over HTTP.
+"""EiN's supervisor: installs, updates and removes the services beside EiN, which EiN asks for over HTTP.
 
 It holds the container engine's socket, which EiN never gets: the socket is root on the machine
 under Docker and the whole account under rootless podman, and EiN faces the network and runs
 modules' code. EiN reaches it on the compose network, with the key SUPERVISOR_KEY, and may ask
-three things, of a fixed set of services:
+four things, of a fixed set of services:
 
   GET  /v0/status            each service: whether it is installed, its container, its image, the
                              release it runs and the newer one an update would install; what the
-                             modules ask for; the job
+                             modules ask for; the job; and what only setup.sh run on the machine
+                             itself can do, when there is something
   POST /v0/install/<name>    install the media service (ems), the language model (llm), the devices
                              sidecar (devices): `setup.sh --<name>`, or the address lookup server
                              (nominatim) with the map of {"region": "europe/sweden"}:
-                             `setup.sh --nominatim <region>`
+                             `setup.sh --nominatim <region>`, which gives an installed one the map of
+                             another region too
+  POST /v0/remove/<name>     take one of those out again: `setup.sh --no-<name>`, which leaves its data
   POST /v0/update            update now, {"services": [...]} or every one with a newer release:
                              `setup.sh --only <names>`, which rolls a service back to the version it
                              ran when the new one does not come up
@@ -41,6 +44,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -88,12 +92,20 @@ SIZES = {
     'nominatim': 'an image of about 1 GB and the map of the region (1.1 GB for Sweden)',
 }
 
+# What stays on the machine when an optional service is removed, as setup.sh leaves it.
+KEEPS = {
+    'ems': 'its image of about 30 GB',
+    'llm': 'its image of about 3 GB, and the model of about 5 GB in the data folder',
+    'devices': "its image, and what the devices' MQTT broker keeps in the data folder",
+    'nominatim': 'its image of about 1 GB, and the map it imported, which it answers from again when it is installed with the same region',
+}
+
 # Where the address lookup server's maps come from, a file a region.
 GEOFABRIK = 'https://download.geofabrik.de'
 REGION = re.compile(r'[a-z0-9-]+(/[a-z0-9-]+)*')
 REGION_NOTE = (
     "It imports the map when it starts, an hour or more for a country and longer for a larger region, and needs memory for about twice the map's file "
-    'meanwhile. Address lookups wait until it is done, and installing another service before then starts the import again.'
+    'meanwhile. Address lookups wait until it is done, and installing or removing a service before then starts the import again.'
 )
 
 
@@ -250,10 +262,12 @@ def describe(name, env, listed, wanted):
     }
     if name in SIZES:
         service['size'] = SIZES[name]
+    if name in KEEPS and service['installed']:
+        service['removal'] = {'keeps': KEEPS[name]}
     if name in wanted:
         service['wanted'] = wanted[name]
     if name == 'nominatim':
-        service['region'] = {'example': 'europe/sweden', 'source': GEOFABRIK, 'note': REGION_NOTE}
+        service['region'] = {'example': 'europe/sweden', 'source': GEOFABRIK, 'note': REGION_NOTE, 'changeable': True}
         if env.get('EIN_NOMINATIM_REGION'):
             service['region']['name'] = env['EIN_NOMINATIM_REGION']
     container = listed.get(name)
@@ -466,7 +480,7 @@ def start_job(args, by):
         (folder / 'job.json').write_text(json.dumps(job))
         engine_cli = env.get('EIN_ENGINE') or 'podman'
         mounts = [f"{env['EIN_SOCKET']}:{SOCKET}", f'{DEPLOY}:{DEPLOY}']
-        for folder_path in {env.get('EIN_DATA'), env.get('EIN_DB_DIR'), env.get('EIN_NOMINATIM_DIR')} - {None, ''}:
+        for folder_path in {env.get(name) for name in ('EIN_DATA', 'EIN_DB_DIR', 'EIN_VOLATILE_DIR', 'EIN_NOMINATIM_DIR')} - {None, ''}:
             mounts.append(f'{folder_path}:{folder_path}')
         command = [engine_cli, 'run', '-d', '--rm', '--name', JOB, '--network', 'host', '--uts', 'host', '--security-opt', 'label=disable']
         command += ['--user', env.get('EIN_SUPERVISOR_USER') or '0:0']
@@ -568,6 +582,22 @@ def schedule():
 # The API.
 
 
+def by_hand():
+    """What only setup.sh run on the machine itself can do, as the command and why; None when there is
+    nothing. A job cannot write the units that start EiN at boot under podman, and leaves `old` in
+    .boot-units when they are not those of its setup.sh (check_boot_units there)."""
+    try:
+        if (DEPLOY / '.boot-units').read_text().strip() != 'old':
+            return None
+    except OSError:
+        return None
+    return {
+        'command': shlex.quote(f'{DEPLOY}/setup.sh'),
+        'why': 'The files that start EiN when the machine boots may be missing or from an older release, and an update from EiN cannot write them. Without them, '
+        'EiN may be out of reach after the machine restarts, or its media service without its files. The run updates EiN too, which is away for a minute or two meanwhile.',
+    }
+
+
 def status():
     env = read_env()
     listed = containers()
@@ -587,6 +617,7 @@ def status():
         'checkError': checked['error'],
         'services': services,
         'job': job_status(env),
+        'byHand': by_hand(),
     }
 
 
@@ -644,15 +675,28 @@ class Handler(BaseHTTPRequestHandler):
                 name = match.group(1)
                 if name not in OPTIONAL:
                     return self.answer(400, {'error': f"{name} is not a service EiN installs: {', '.join(sorted(OPTIONAL))} are"})
+                region = body.get('region')
                 if installed(name, env):
-                    return self.answer(409, {'error': f'{TITLES[name]} is installed already'})
+                    if name != 'nominatim':
+                        return self.answer(409, {'error': f'{TITLES[name]} is installed already'})
+                    if not region or region == env.get('EIN_NOMINATIM_REGION'):
+                        return self.answer(
+                            409, {'error': f"{TITLES[name]} is installed already, with the map of {env.get('EIN_NOMINATIM_REGION')}: another region gives it that one's map"}
+                        )
                 if name != 'nominatim':
                     return self.answer(202, {'job': start_job([f'--{name}'], by)})
-                region = body.get('region')
                 problem = region_problem(region, env)
                 if problem:
                     return self.answer(400, {'error': problem})
                 return self.answer(202, {'job': start_job(['--nominatim', region], by)})
+            match = re.match(r'^/v0/remove/([a-z]+)$', self.path)
+            if match:
+                name = match.group(1)
+                if name not in OPTIONAL:
+                    return self.answer(400, {'error': f"{name} is not a service EiN removes: {', '.join(sorted(OPTIONAL))} are"})
+                if not installed(name, env):
+                    return self.answer(409, {'error': f'{TITLES[name]} is not installed'})
+                return self.answer(202, {'job': start_job([f'--no-{name}'], by)})
             if self.path == '/v0/update':
                 names = body.get('services') or updatable(env)
                 if not names:

@@ -19,11 +19,13 @@
 #   ./setup.sh --core-version X   update EiN to its release X instead of the newest, as EiN asks when
 #                                 it cannot update from the one here at once: --only core
 #                                 --core-version 0.4.0, then ./setup.sh again for the newest
-#   ./setup.sh --no-supervisor    leave the supervisor out, which installs and updates the services
-#                                 when EiN asks; --supervisor adds it again
+#   ./setup.sh --no-supervisor    leave the supervisor out, which installs, updates and removes the
+#                                 services when EiN asks; --supervisor adds it again
 #   ./setup.sh --source URL       fetch the sources and the modules from this organisation instead
 #   ./setup.sh --insecure-source  let --source be plain http:// on another machine (see below)
 #   ./setup.sh --db-dir DIR       keep the database in this folder instead of db under the data folder
+#   ./setup.sh --volatile-dir DIR keep the renditions in this folder instead of files-volatile under
+#                                 the data folder, such as on a faster disk than the originals'
 #   ./setup.sh --http-port N      the web interface's port (default: 8080, or the next free one)
 #   ./setup.sh --ssh-port N       SSH and SFTP's port (default: 2222, or the next free one)
 #   ./setup.sh --bind ADDRESS     the address they listen on: 0.0.0.0, every one (default), or
@@ -38,7 +40,7 @@
 #                                 renditions, the modules and .env; --keep N removes all but the newest N
 #   ./setup.sh --restore DIR      put a backup back, the newest in DIR or the one DIR is, and start EiN on it:
 #                                 here, replacing what this installation holds, or on a new machine
-#                                 (with --data, --db-dir and --engine, as at an install)
+#                                 (with --data, --db-dir, --volatile-dir and --engine, as at an install)
 #
 # The first run only, when it writes .env:
 #   --data DIR                    the folder for your originals, the renditions, scratch space, the
@@ -86,10 +88,12 @@
 #
 # An installation from GitHub's einhq has the supervisor (compose.supervisor.yaml), unless
 # --no-supervisor leaves it out: a container holding the engine's socket, which installs the media
-# service, the language model and the sidecar when EiN asks, and updates the services with their
-# modules and each night at EIN_UPDATE_AT in .env (04:00; off for never). There every run, its own
-# and this one alike, runs in the supervisor's image, with the compose that comes with it, so this
-# machine needs the engine alone.
+# service, the language model, the sidecar and the address lookup server when EiN asks, or removes
+# them, and updates the services with their modules and each night at EIN_UPDATE_AT in .env (04:00;
+# off for never). There every run, its own and this one alike, runs in the supervisor's image, with
+# the compose that comes with it, so this machine needs the engine alone. What starts EiN at boot
+# under podman is written on this machine itself, which a run the supervisor starts cannot do: when
+# that is missing or old, EiN says to run ./setup.sh here once.
 #
 # The secrets come in the environment, every other setting as an option. setup.sh asks nothing:
 # the installer asks, and passes the answers on.
@@ -99,7 +103,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$here"
 
 main() {
-  local args=("$@") want_ems= want_llm= want_devices= nominatim= modules=() source= insecure= db_dir= only= key=${EIN_SOURCE_KEY:-} options=0 unknown=
+  local args=("$@") want_ems= want_llm= want_devices= nominatim= modules=() source= insecure= db_dir= volatile_dir= only= key=${EIN_SOURCE_KEY:-} options=0 unknown=
   local http_port= ssh_port= bind= timezone= want_supervisor= updating= backup_dir= restore_dir= keep= name=
   core_version=
   data_dir= want_engine=
@@ -134,8 +138,13 @@ main() {
         ;;
       --insecure-source) insecure=1 ;;
       --db-dir)
-        [ $# -ge 2 ] || fail "--db-dir needs a folder"
-        db_dir=$2
+        [ $# -ge 2 ] && [[ $2 == /?* ]] || fail "--db-dir takes a folder's absolute path, such as /srv/ssd/ein-db"
+        db_dir=${2%/}
+        shift
+        ;;
+      --volatile-dir)
+        [ $# -ge 2 ] && [[ $2 == /?* ]] || fail "--volatile-dir takes a folder's absolute path, such as /srv/ssd/ein-volatile"
+        volatile_dir=$(realpath -ms "$2")
         shift
         ;;
       --data)
@@ -219,9 +228,9 @@ main() {
   fi
   [ -z "$keep" ] || fail "--keep goes with --backup"
   if [ -n "$restore_dir" ]; then
-    [ "$options" = "$((${data_dir:+1} + ${db_dir:+1} + ${want_engine:+1} + 1))" ] ||
-      fail "--restore takes --data, --db-dir and --engine beside it, and no other option"
-    restore "$restore_dir" "$db_dir"
+    [ "$options" = "$((${data_dir:+1} + ${db_dir:+1} + ${volatile_dir:+1} + ${want_engine:+1} + 1))" ] ||
+      fail "--restore takes --data, --db-dir, --volatile-dir and --engine beside it, and no other option"
+    restore "$restore_dir" "$db_dir" "$volatile_dir"
     # The backup's .env names the installation it was.
     pick_project
   fi
@@ -229,7 +238,8 @@ main() {
   update_self "$source" "${args[@]}"
   [ -z "$unknown" ] || fail "unknown option $unknown (--help lists them)"
   pick_engine
-  supervise "$want_supervisor" "$source" "$only" "${args[@]}"
+  supervise "$want_supervisor" "$source" "$only" "$db_dir" "$volatile_dir" "${args[@]}"
+  [ -z "${EIN_KEEP_CURRENT:-}" ] || check_boot_units
   pick_compose
   if [ -n "$only" ]; then
     [ "$options" = 0 ] || fail "--only updates what is installed: give the other options without it"
@@ -286,7 +296,8 @@ main() {
   [ -z "$source" ] || set_source "$source"
   [ -z "$insecure" ] || set_env EIN_SOURCE_INSECURE 1
   [ -z "$key" ] || set_env EIN_SOURCE_KEY "$key"
-  [ -z "$db_dir" ] || set_db_dir "$db_dir"
+  [ -z "$db_dir" ] || set_env EIN_DB_DIR "$db_dir"
+  [ -z "$volatile_dir" ] || set_volatile_dir "$volatile_dir"
   load_env
   check_core_version
   module_sources
@@ -779,8 +790,8 @@ pick_engine() {
 # and an installation from before it gets it with --supervisor. One whose image cannot be had, or
 # whose engine has no socket to give it, goes on without it, and says so.
 supervise() {
-  local want=$1 source=$2 only=$3 kept= from status=0 data db nominatim_dir mounts=()
-  shift 3
+  local want=$1 source=$2 only=$3 db=$4 volatile=$5 kept= from status=0 data folder mounts=()
+  shift 5
   [ -z "${EIN_SUPERVISOR_JOB:-}" ] || return 0
   [ -f .env ] || [ -z "$only" ] || return 0
   if [ -f .env ]; then
@@ -806,16 +817,21 @@ supervise() {
   fi
   set_env EIN_SUPERVISOR 1
   data=$(sed -n 's/^EIN_DATA=//p' .env)
-  db=$(sed -n 's/^EIN_DB_DIR=//p' .env)
+  [ -z "$volatile" ] || own_volatile_dir "$volatile" "$data" "${db:-$(sed -n 's/^EIN_DB_DIR=//p' .env)}"
   mounts=(-v "$(sed -n 's/^EIN_SOCKET=//p' .env):/run/engine.sock" -v "$here:$here" -v "$data:$data")
-  [ -z "$db" ] || mounts+=(-v "$db:$db")
-  nominatim_dir=$(sed -n 's/^EIN_NOMINATIM_DIR=//p' .env)
-  [ -z "$nominatim_dir" ] || { mkdir -p "$nominatim_dir"; mounts+=(-v "$nominatim_dir:$nominatim_dir"); }
+  # Those outside the data folder, and the ones this run's options name, which .env gets there.
+  while read -r folder; do
+    [ -n "$folder" ] || continue
+    mkdir -p "$folder"
+    mounts+=(-v "$folder:$folder")
+  done < <({
+    sed -n 's/^\(EIN_DB_DIR\|EIN_VOLATILE_DIR\|EIN_NOMINATIM_DIR\)=//p' .env
+    printf '%s\n' "$db" "$volatile"
+  } | sort -u)
   local user gid
   user=$(sed -n 's/^EIN_SUPERVISOR_USER=//p' .env)
   gid=$(sed -n 's/^EIN_SOCKET_GID=//p' .env)
   mkdir -p "$data"
-  [ -z "$db" ] || mkdir -p "$db"
   # Its network and name are this machine's, so it sees the ports taken here and EiN's own.
   supervisor_image
   "$engine" run --rm --name ein-setup --network host --uts host --security-opt label=disable \
@@ -1131,6 +1147,11 @@ EIN_SOURCE_KEY=
 # moves it, such as onto a faster disk than the one the files are on; empty keeps it in the container
 # engine's storage, as the volume <name>_db.
 EIN_DB_DIR=$data/db
+
+# The renditions' folder, the thumbnails and playable videos EiN makes from your originals, which every
+# view reads: on a disk with fast random reads if there is one. setup.sh --volatile-dir sets it;
+# empty keeps them in files-volatile under EIN_DATA.
+EIN_VOLATILE_DIR=
 EOF
   chmod 600 .env
   echo "Wrote .env: your files go under $data"
@@ -1237,7 +1258,14 @@ load_env() {
   [ -n "${EIN_USER:-}" ] || pick_user
 }
 
-# The folders in the data folder that EiN and the sidecar write, which belong to EIN_USER.
+# The renditions' folder: the one EIN_VOLATILE_DIR names, or files-volatile in the data folder.
+volatile_dir() { echo "${EIN_VOLATILE_DIR:-$EIN_DATA/files-volatile}"; }
+
+# Where a folder of a name is in the data folder or in a backup: in it, but for the renditions
+# of a data folder, which may be elsewhere.
+folder_in() { if [ "$1" = "$EIN_DATA" ] && [ "$2" = files-volatile ]; then volatile_dir; else echo "$1/$2"; fi; }
+
+# The folders of the data folder that EiN and the sidecar write, which belong to EIN_USER.
 OWNED_FOLDERS=(files files-volatile modules mqtt)
 
 # The user EiN and the sidecar run as, with no capabilities, EIN_USER in .env: root in the container
@@ -1247,13 +1275,14 @@ OWNED_FOLDERS=(files files-volatile modules mqtt)
 # written there as another user, such as by an EiN that ran as root, in a container of the
 # database's image when the image is here (ein/core#1385).
 pick_user() {
-  local user folder
+  local user folder path
   if rootless; then user=0:0; elif [ "$(id -u)" != 0 ]; then user=$(id -u):$(id -g); else user=65532:65532; fi
   if "$engine" image inspect "$(image_of db)" >/dev/null 2>&1; then
     for folder in "${OWNED_FOLDERS[@]}"; do
-      [ -d "$EIN_DATA/$folder" ] || continue
-      db_sh "$EIN_DATA/$folder" z "find /d \\( ! -user ${user%:*} -o ! -group ${user#*:} \\) -exec chown -h $user {} +" ||
-        fail "what is in $EIN_DATA/$folder could not all be given to the user EiN runs as, $user (in the container)"
+      path=$(folder_in "$EIN_DATA" "$folder")
+      [ -d "$path" ] || continue
+      db_sh "$path" z "find /d \\( ! -user ${user%:*} -o ! -group ${user#*:} \\) -exec chown -h $user {} +" ||
+        fail "what is in $path could not all be given to the user EiN runs as, $user (in the container)"
     done
   fi
   set_env EIN_USER "$user"
@@ -1270,19 +1299,24 @@ rootless() {
   fi
 }
 
-# The data folder, its owner's alone, with every folder in it: those EiN and the sidecar write are
-# EIN_USER's, which they are already but where root runs setup.sh.
+# The data folder with every folder in it, and the renditions' where that is another, their owner's
+# alone: those EiN and the sidecar write are EIN_USER's, which they are already but where root runs
+# setup.sh.
 data_folders() {
-  local folder
-  mkdir -p "$EIN_DATA"/{files,old,files-volatile,llm,modules}
+  local folder path
+  mkdir -p "$EIN_DATA"/{files,old,llm,modules} "$(volatile_dir)"
   [ "$EIN_DEVICES" != 1 ] || mkdir -p "$EIN_DATA/mqtt"
   if [ "$EIN_NOMINATIM" = 1 ] && [ ! -d "$(nominatim_dir)" ]; then
     mkdir -p "$(nominatim_dir)"
     nominatim_imports=1
   fi
   chmod 700 "$EIN_DATA"
+  [ -z "${EIN_VOLATILE_DIR:-}" ] || chmod 700 "$EIN_VOLATILE_DIR"
   [ "$(id -u)" = 0 ] && [ "$EIN_USER" != 0:0 ] || return 0
-  for folder in "${OWNED_FOLDERS[@]}"; do [ ! -d "$EIN_DATA/$folder" ] || chown "$EIN_USER" "$EIN_DATA/$folder"; done
+  for folder in "${OWNED_FOLDERS[@]}"; do
+    path=$(folder_in "$EIN_DATA" "$folder")
+    [ ! -d "$path" ] || chown "$EIN_USER" "$path"
+  done
 }
 
 # The address lookup server with a region's map, or left out with none. A region Geofabrik has no
@@ -1488,10 +1522,44 @@ module_sources() {
   fi
 }
 
-set_db_dir() {
-  [[ $1 == /* ]] || fail "--db-dir takes an absolute path: $1"
-  set_env EIN_DB_DIR "${1%/}"
+# The renditions kept in another folder, one of their own: a restore removes what else is in it. Those
+# made already are not left behind: the folder holds them all, or this says how to copy them. The
+# data folder's own files-volatile is the default again.
+set_volatile_dir() {
+  local data was new=$1
+  data=$(sed -n 's/^EIN_DATA=//p' .env | tail -1)
+  was=$(sed -n 's/^EIN_VOLATILE_DIR=//p' .env | tail -1)
+  was=${was:-$data/files-volatile}
+  if [ "$new" != "$was" ]; then
+    own_volatile_dir "$new" "$data" "$(sed -n 's/^EIN_DB_DIR=//p' .env | tail -1)"
+    mkdir -p "$new"
+    [ -w "$new" ] || fail "$new is not yours to write, and EiN keeps the renditions there: give the folder to the user who runs ./setup.sh first"
+    [ -z "$(comm -23 <(names_in "$was") <(names_in "$new"))" ] ||
+      fail "the renditions are in $was, and not all of them in $new. Copy them there first:
+  $engine compose stop core
+  cp -a $was/. $new/
+then run ./setup.sh --volatile-dir $new again, and remove $was once EiN shows your pictures"
+    [ -z "$(comm -13 <(names_in "$was") <(names_in "$new"))" ] ||
+      fail "$new holds other files than the renditions: --volatile-dir takes a folder of their own, empty or with a copy of them"
+  fi
+  [ "$new" != "$data/files-volatile" ] || new=
+  set_env EIN_VOLATILE_DIR "$new"
 }
+
+# Refuses a folder for the renditions that is in the data folder, but for files-volatile there, or in
+# the database's, or that either is in.
+own_volatile_dir() {
+  local new=$1 other
+  [ "$new" != "$2/files-volatile" ] || return 0
+  shift
+  for other in "$@"; do
+    [ -z "$other" ] || { [[ $new/ != "$other"/* ]] && [[ $other/ != "$new"/* ]]; } ||
+      fail "--volatile-dir takes a folder apart from the data folder and the database's, neither in $other nor around it: $new"
+  done
+}
+
+# The names in a folder, sorted; none when it is not there.
+names_in() { [ ! -d "$1" ] || ls -A "$1" | sort; }
 
 # A command in the database's image as its root, with a folder or a volume mounted at /d with the
 # mount's options: the folder's owner and contents as the database sees them, which under rootless
@@ -1709,6 +1777,8 @@ write_override() {
             env+=("CFG_SUPERVISOR_KEY: \${SUPERVISOR_KEY}")
           fi
           [ ${#env[@]} = 0 ] || lines+=("environment:" "${env[@]/#/  }")
+          # In place of compose.yaml's, which has the same target and options.
+          [ -z "${EIN_VOLATILE_DIR:-}" ] || lines+=("volumes: [\"\${EIN_VOLATILE_DIR}:/files-volatile:z\"]")
           [ -z "$files_published" ] ||
             lines+=("ports: [\"\${EIN_BIND:-0.0.0.0}:\${CFG_EMS_FILES_PORT:-2224}:\${CFG_EMS_FILES_PORT:-2224}\"]")
           ;;
@@ -1969,20 +2039,97 @@ wait_for_ein() {
 # starts the containers. Rootless podman's bridge networks share one pasta, which takes the
 # machine's address as it is when the first container on them starts, and keeps to that: started
 # before there is one, host.containers.internal leads nowhere, so the media service reads no file of
-# EiN's, and a port bound to the machine's address cannot be opened. The unit is the user's, which
-# systemd cannot order after the system's network-online.target.
-wait_for_network() {
-  local file=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/podman-restart.service.d/ein.conf want
-  want="# Written by EiN's setup.sh: the containers start once the machine has its network address.
+# EiN's, and a port bound to the machine's address cannot be opened. Systemd cannot order a user's
+# unit after the system's network-online.target, and that may wait for nothing.
+# A container that does not start makes podman exit with 125, which must not fail the unit: systemd
+# would end what watches every other container with it, and under rootless podman their ports.
+# ein-boot.service then sees to what is left. When the minute ran out, it waits for the network, and
+# ends that pasta, which podman starts again without stopping a container. A container with a pasta of
+# its own, as EiN has (pick_ein_network), it restarts when that has no default route: pasta then took
+# another bridge's address, such as docker0's, and answers on this machine's loopback alone. One that
+# found no address at all makes up a network with a default route, and is reached like any other.
+# It tries the containers that did not start again for some ten minutes: a graphics card's CDI spec,
+# a disk or a port may be late too. Only those, so one stopped by hand meanwhile stays down. What it
+# starts runs in scopes of its own, since the rest of a service ends with it, and logs as ein-boot
+# from there.
+# Sets restart and boot, the caller's, to the text of the two. Takes what systemctl needs to reach
+# the units: --user, or nothing for root's.
+boot_unit_texts() {
+  local scope=("$@")
+  restart="# Written by EiN's setup.sh: the containers start once the machine has its network address, and
+# one that does not start leaves the others' ports alone.
+[Unit]
+Wants=ein-boot.service
+
 [Service]
-ExecStartPre=/bin/sh -c 'for i in \$\$(seq 60); do ip -4 route show default | grep -q . && exit 0; sleep 1; done; echo \"no network address after a minute, starting without one\" >&2'"
-  [ "$(cat "$file" 2>/dev/null)" != "$want" ] || return 0
-  if mkdir -p "${file%/*}" 2>/dev/null && echo "$want" 2>/dev/null >"$file"; then
-    systemctl --user daemon-reload 2>/dev/null || true
-    echo "podman-restart.service waits at boot until the machine has its network address"
-  else
-    echo "podman-restart.service does not wait at boot for the machine's network address: $file could not be written" >&2
+ExecStartPre=/bin/sh -c 'rm -f %t/ein-no-network; for i in \$\$(seq 60); do ip -4 route show default | grep -q . && exit 0; sleep 1; done; touch %t/ein-no-network; echo \"no network address after a minute, starting without one\" >&2'
+SuccessExitStatus=125"
+  boot="# Written by EiN's setup.sh: sees to the containers that podman-restart.service left without the
+# machine's network address, or could not start.
+[Unit]
+Description=Give the containers a network address that came late, and start those that did not start
+After=podman-restart.service
+
+[Service]
+SyslogIdentifier=ein-boot
+ExecStart=/bin/sh -c 'if [ -e %t/ein-no-network ]; then \\
+  until ip -4 route show default | grep -q .; do sleep 2; done; \\
+  echo \"the network address is there, giving it to the containers\"; \\
+  shared=%t/containers/networks/rootless-netns/rootless-netns-conn.pid; \\
+  [ -e \$\$shared ] && pkill -F \$\$shared pasta && while pgrep -F \$\$shared pasta >/dev/null 2>&1; do sleep 0.1; done && \\
+    systemd-run ${scope[*]} --scope --quiet podman unshare --rootless-netns true; \\
+  late=; \\
+  for name in \$\$(podman ps --format \"{{.Names}}\" --filter restart-policy=always); do \\
+    case \$\$(podman inspect --format \"{{.HostConfig.NetworkMode}}\" \$\$name) in pasta*) ;; *) continue ;; esac; \\
+    podman unshare nsenter -n -t \$\$(podman inspect --format \"{{.State.Pid}}\" \$\$name) ip -4 route show default | grep -q . || late=\"\$\$late \$\$name\"; \\
+  done; \\
+  [ -z \"\$\$late\" ] || { echo \"restarting what started on another network than the machine:\$\$late\"; \\
+    systemd-run ${scope[*]} --scope --quiet podman restart \$\$late; }; \\
+  rm -f %t/ein-no-network; \\
+fi; \\
+down=\$\$(podman ps -aq --filter restart-policy=always --filter status=created --filter status=exited | sed \"s/^/--filter id=/\"); \\
+[ -n \"\$\$down\" ] || exit 0; \\
+for wait in 5 10 20 40 80 160 300 0; do \\
+  systemd-run ${scope[*]} --scope --quiet podman start --all \$\$down && echo \"every container has started\" && exit 0; \\
+  sleep \$\$wait; \\
+done; \\
+echo \"gave up on the containers that do not start; podman ps -a shows them\" >&2; exit 1'"
+}
+
+# Which text of the two this setup.sh writes, whoever's units they are.
+boot_units_version() {
+  local restart boot
+  boot_unit_texts --user
+  printf '%s\n' "$restart" "$boot" | sha256sum | cut -c1-16
+}
+
+# Writes the two where they are missing or another setup.sh's, and keeps in .boot-units, in this
+# folder, which text they have: the supervisor's runs, in a container, see nothing else of them.
+boot_units() {
+  local units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user restart boot
+  [ $# != 0 ] || units=/etc/systemd/system
+  boot_unit_texts "$@"
+  if [ "$(cat "$units/podman-restart.service.d/ein.conf" 2>/dev/null)" != "$restart" ] ||
+    [ "$(cat "$units/ein-boot.service" 2>/dev/null)" != "$boot" ]; then
+    if ! { mkdir -p "$units/podman-restart.service.d" 2>/dev/null &&
+      echo "$boot" 2>/dev/null >"$units/ein-boot.service" &&
+      echo "$restart" 2>/dev/null >"$units/podman-restart.service.d/ein.conf"; }; then
+      echo "podman-restart.service does not wait at boot for the machine's network address, nor is a container that does not start retried: $units could not be written" >&2
+      return 0
+    fi
+    systemctl "$@" daemon-reload 2>/dev/null || true
+    echo "podman-restart.service waits at boot for the machine's network address, and ein-boot.service retries a container that does not start"
   fi
+  boot_units_version >.boot-units
+}
+
+# In a run the supervisor started, which cannot write them: whether the last run on this machine
+# itself wrote the units as this setup.sh has them. Where it did not, .boot-units says old until one
+# does, and the supervisor's status tells EiN.
+check_boot_units() {
+  [ "$engine" = podman ] && [ "$(cat .boot-units 2>/dev/null)" != "$(boot_units_version)" ] || return 0
+  echo old >.boot-units
+  echo "The files that start EiN at boot may be missing or old: run $here/setup.sh once on the machine itself"
 }
 
 # Whether EiN starts again when the machine does, made so where this user may, and what it takes
@@ -1996,6 +2143,8 @@ after_reboot() {
       todo+=("sudo systemctl enable docker")
   else
     [ "$(id -u)" != 0 ] || scope=()
+    # Without systemd there are no units to write.
+    [ -d /run/systemd/system ] || boot_units_version >.boot-units
     if ! systemctl "${scope[@]}" is-enabled --quiet podman-restart.service 2>/dev/null; then
       if systemctl "${scope[@]}" enable podman-restart.service >/dev/null 2>&1; then
         echo "Enabled podman-restart.service, which starts EiN's containers at boot"
@@ -2010,7 +2159,7 @@ after_reboot() {
         todo+=("sudo loginctl enable-linger $user")
       fi
     fi
-    [ "$(id -u)" = 0 ] || ! systemctl --user is-enabled --quiet podman-restart.service 2>/dev/null || wait_for_network
+    ! systemctl "${scope[@]}" is-enabled --quiet podman-restart.service 2>/dev/null || boot_units "${scope[@]}"
   fi
   if [ ${#todo[@]} = 0 ]; then
     echo "EiN starts again when the machine does."
@@ -2030,20 +2179,22 @@ BACKED_UP=(files files-volatile old modules)
 backed_up_rsync() { rsync -a --numeric-ids --exclude=/albums --exclude='/.staging-*' --exclude='/.replaced-*' "$@"; }
 
 # The folders named of those a backup holds copied from one folder to another, a folder of each name
-# in both, with rsync's options given; a file the same in the folder of that name in the third, an
-# earlier backup, is a hard link to it there. A file that went while it was copied is left out, and
-# said: rsync's 24.
+# in both (folder_in), with rsync's options given; a file the same in the folder of that name in the
+# third, an earlier backup, is a hard link to it there. A file that went while it was copied is left
+# out, and said: rsync's 24.
 copy_backed_up() {
-  local from=$1 to=$2 base=$3 names=$4 name status link
+  local source=$1 target=$2 base=$3 names=$4 name from to status link
   shift 4
   for name in $names; do
-    [ -d "$from/$name" ] || continue
-    mkdir -p "$to/$name"
+    from=$(folder_in "$source" "$name")
+    to=$(folder_in "$target" "$name")
+    [ -d "$from" ] || continue
+    mkdir -p "$to"
     link=()
     [ -z "$base" ] || [ ! -d "$base/$name" ] || link=(--link-dest="$base/$name")
     status=0
-    backed_up_rsync "$@" "${link[@]}" "$from/$name/" "$to/$name/" || status=$?
-    [ "$status" = 0 ] || [ "$status" = 24 ] || fail "$from/$name could not be copied to $to/$name: rsync's output above says why"
+    backed_up_rsync "$@" "${link[@]}" "$from/" "$to/" || status=$?
+    [ "$status" = 0 ] || [ "$status" = 24 ] || fail "$from could not be copied to $to: rsync's output above says why"
   done
 }
 
@@ -2052,7 +2203,7 @@ copy_backed_up() {
 #   ein.dump    the database, pg_dump's custom format, with the content EiN keeps in it
 #   env         .env, with the passwords nothing else keeps, and ems.keys beside it when there is one
 #   about       when, from where, and the TimescaleDB version the dump loads into
-#   files …     the data folder's folders in BACKED_UP
+#   files …     the data folder's folders in BACKED_UP, the renditions wherever they are
 #
 # A file the backup before it holds unchanged is a hard link to it there, so each backup takes the
 # room of what changed, while each is whole by itself; --keep N removes all but the newest N. A
@@ -2074,6 +2225,7 @@ backup() {
   mkdir -p "$dir"
   dir=$(cd "$dir" && pwd)
   [[ $dir/ != "$EIN_DATA"/* ]] || fail "the backup goes outside the data folder, $EIN_DATA: $dir is in it"
+  [[ $dir/ != "$(volatile_dir)"/* ]] || fail "the backup goes outside the renditions' folder, $(volatile_dir): $dir is in it"
   db=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=db | head -1)
   [ -n "$db" ] || fail "the database is not running, and a backup dumps it: start EiN first, $engine compose up -d"
   timescale=$(db_query "$db" ein "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")
@@ -2181,18 +2333,18 @@ prune_backups() {
 # A backup put back: its .env here, with this machine's own settings, and its files in the data
 # folder, replacing what an installation here holds. Then setup.sh runs as an update would, and loads
 # the dump into the database before EiN starts on it (restore_db); a run cut short is finished by the
-# next. On a new machine, --data and --db-dir name the folders, as at an install; an installation here
-# keeps its own, and its engine. The backup's database password does not matter: the database gets the
-# one of .env.
+# next. On a new machine, --data, --db-dir and --volatile-dir name the folders, as at an install; an
+# installation here keeps its own, and its engine. The backup's database password does not matter: the
+# database gets the one of .env.
 restore() {
-  local backup data db_dir=$2 name id kept=()
+  local backup data db_dir=$2 volatile=$3 name id kept=()
   backup=$(newest_backup "$1") || fail "$1 holds no backup made by setup.sh --backup: no ein.dump, env and about in it or in its latest"
   command -v rsync >/dev/null || fail "--restore copies the files with rsync, which is not installed here"
   pick_engine
   if [ -f .env ]; then
-    [ -z "$data_dir" ] && [ -z "$db_dir" ] ||
-      fail "--data and --db-dir are for a new machine: the installation here keeps its folders, $(sed -n 's/^EIN_DATA=//p' .env)"
-    for name in EIN_DATA EIN_DB_DIR EIN_NOMINATIM_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU; do
+    [ -z "$data_dir$db_dir$volatile" ] ||
+      fail "--data, --db-dir and --volatile-dir are for a new machine: the installation here keeps its folders, $(sed -n 's/^EIN_DATA=//p' .env)"
+    for name in EIN_DATA EIN_DB_DIR EIN_VOLATILE_DIR EIN_NOMINATIM_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU; do
       ! grep -q "^$name=" .env || kept+=("$(grep -m1 "^$name=" .env)")
     done
     id=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
@@ -2202,15 +2354,19 @@ restore() {
     mkdir -p "$data"
     data=$(cd "$data" && pwd)
     db_dir=${db_dir:-$data/db}
-    [[ $db_dir == /* ]] || fail "--db-dir takes an absolute path: $db_dir"
-    no_earlier_db "${db_dir%/}"
-    kept=("EIN_DATA=$data" "EIN_DB_DIR=${db_dir%/}" "EIN_ENGINE=$engine" "EIN_GPU=$(gpu_here && echo 1 || echo 0)")
+    no_earlier_db "$db_dir"
+    if [ -n "$volatile" ]; then
+      own_volatile_dir "$volatile" "$data" "$db_dir"
+      [ -z "$(names_in "$volatile")" ] || fail "$volatile is not empty: --volatile-dir takes an empty folder for the backup's renditions"
+      [ "$volatile" != "$data/files-volatile" ] || volatile=
+    fi
+    kept=("EIN_DATA=$data" "EIN_DB_DIR=$db_dir" "EIN_VOLATILE_DIR=$volatile" "EIN_ENGINE=$engine" "EIN_GPU=$(gpu_here && echo 1 || echo 0)")
   fi
   step "Putting back the backup of $(sed -n 's/^date=//p' "$backup/about") from $(sed -n 's/^host=//p' "$backup/about")"
   install -m 600 "$backup/env" .env
   # This machine's own: the user EiN runs as and its name are chosen again where they are new, and
   # the supervisor's socket and user by supervise.
-  for name in EIN_DATA EIN_DB_DIR EIN_NOMINATIM_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU EIN_SOCKET EIN_SOCKET_GID EIN_SUPERVISOR_USER EIN_DEPLOY; do
+  for name in EIN_DATA EIN_DB_DIR EIN_VOLATILE_DIR EIN_NOMINATIM_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU EIN_SOCKET EIN_SOCKET_GID EIN_SUPERVISOR_USER EIN_DEPLOY; do
     unset_env "$name"
   done
   for name in "${kept[@]}"; do set_env "${name%%=*}" "${name#*=}"; done
@@ -2220,7 +2376,7 @@ restore() {
   echo "Copying the files into $EIN_DATA"
   copy_backed_up "$backup" "$EIN_DATA" "" "${BACKED_UP[*]}" --delete
   if [ "$(id -u)" = 0 ] && [ "$EIN_USER" != 0:0 ]; then
-    for name in "${BACKED_UP[@]}"; do chown -R "$EIN_USER" "$EIN_DATA/$name/"; done
+    for name in "${BACKED_UP[@]}"; do chown -R "$EIN_USER" "$(folder_in "$EIN_DATA" "$name")/"; done
   fi
   mkdir -p "$EIN_DATA/restore"
   cp "$backup/ein.dump" "$backup/about" "$EIN_DATA/restore/"
@@ -2255,6 +2411,10 @@ restore_db() {
   printf '%s\n' "ALTER ROLE ein PASSWORD :'password';" |
     "$engine" exec -i "$db" psql -X -q -v ON_ERROR_STOP=1 -v "password=$POSTGRES_PASSWORD" -U ein -d postgres
   rm -rf "$EIN_DATA/restore"
+  # A dump has no planner statistics, and autovacuum may have analyzed a table before the restore made
+  # its indexes and statistics objects: it would come round for those only when a tenth of it changed.
+  echo "Analyzing it, so that EiN's queries find their indexes"
+  db_query "$db" ein "ANALYZE" >/dev/null || echo "ANALYZE failed: EiN works, slowly until the database has analyzed itself" >&2
   echo "The database is the backup's"
 }
 

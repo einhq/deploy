@@ -55,8 +55,9 @@ services:
   # The modules are EiN's to install, into the modules folder under EIN_DATA, which keeps them
   # across updates: the ones EIN_MODULES names (setup.sh --module adds one) at its start when they
   # are missing, and any other from Settings → Modules. The three data folders: /files the
-  # originals, /old older originals, /files-volatile the renditions. `z` labels them shared
-  # under SELinux and is ignored elsewhere. The media service reaches the files
+  # originals, /old older originals, /files-volatile the renditions, which are in the folder
+  # EIN_VOLATILE_DIR names instead when setup.sh --volatile-dir set it (compose.override.yaml). `z`
+  # labels them shared under SELinux and is ignored elsewhere. The media service reaches the files
   # of its requests at the ems-files port, CFG_EMS_FILES_ADDRESS, which setup.sh writes.
   #
   # It runs as EIN_USER, who owns the data folder (setup.sh), with no capabilities.

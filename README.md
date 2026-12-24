@@ -108,9 +108,9 @@ and removes the images they named.
 
 A backup is a folder named by the time it began, such as `2026-11-26-033000`, beside `latest`, which
 points at the newest: the database as a dump (`ein.dump`), `.env` and `ems.keys` (`env`), and of the
-data folder `files`, `files-volatile` (the renditions), `old` and `modules`. A file the backup
-before holds unchanged is a hard link to it there, so a backup takes the room of what changed while
-each is whole on its own; `--keep N` removes all but the newest N. The model, Nominatim's map,
+data folder `files`, `files-volatile` (the renditions, wherever `EIN_VOLATILE_DIR` has them), `old`
+and `modules`. A file the backup before holds unchanged is a hard link to it there, so a backup takes
+the room of what changed while each is whole on its own; `--keep N` removes all but the newest N. The model, Nominatim's map,
 `src/` and `compose.override.yaml` are made again, and with the Album folders module its folders in
 `files/albums`. It needs `rsync`, and it backs up a running EiN: the files are copied while EiN runs,
 then EiN is paused while what changed is copied and the dump takes its snapshot, which is as long
@@ -122,9 +122,9 @@ machine, encrypted.
 
 `--restore DIR` takes the newest backup in `DIR`, or the backup `DIR` is. Here, it replaces the
 database and the files of the installation with the backup's; on a new machine, in a fresh clone of
-this repository, it installs EiN from the backup, with `--data`, `--db-dir` and `--engine` as at an
-install. It puts back `.env` with this machine's own settings in it, copies the files into the data
-folder, and runs `setup.sh`, which loads the dump into the database before EiN starts on it, keeping
+this repository, it installs EiN from the backup, with `--data`, `--db-dir`, `--volatile-dir` and
+`--engine` as at an install. It puts back `.env` with this machine's own settings in it, copies the
+files into the data folder, and runs `setup.sh`, which loads the dump into the database before EiN starts on it, keeping
 the database at the release the backup names, since a dump loads only into the TimescaleDB it was
 made with. A run cut short is finished by `./setup.sh`.
 
@@ -136,13 +136,14 @@ one container that holds the container engine's socket, which EiN never gets: Do
 root on the machine, and rootless podman's the whole account, while EiN faces the network and runs
 its modules' code. EiN asks it, on the compose network with `SUPERVISOR_KEY`, for a fixed set of
 services by name: to install the media service, the language model, the sidecar or the address lookup
-server with a region's map, to update any service, or how each stands. Settings → Modules in EiN shows them, and `supervisor status`,
-`supervisor install` and `supervisor update` in EiN's shell do the same.
+server with a region's map, to give that server another region, to remove any of the four, to update
+any service, or how each stands. Settings → Modules in EiN shows them, and `supervisor status`,
+`supervisor install`, `supervisor remove` and `supervisor update` in EiN's shell do the same.
 
 It does each as a job, `setup.sh` with the options for it, run in a container of its own image
-(`supervisor/`, `ghcr.io/einhq/supervisor`) with this folder and the data folder mounted at their
-own paths, which goes on while the supervisor is made again; its output is in `supervisor/` in the
-data folder. Once an hour it reads which releases GitHub's registry has, and says of each service
+(`supervisor/`, `ghcr.io/einhq/supervisor`) with this folder, the data folder and the folders `.env`
+names outside it mounted at their own paths, which goes on while the supervisor is made again; its
+output is in `supervisor/` in the data folder. Once an hour it reads which releases GitHub's registry has, and says of each service
 the newer release an update would install, when there is one; the model and the address lookup server
 have one when `compose.llm.yaml` or `compose.nominatim.yaml` names another image than they run. A
 region is checked before the job starts: Geofabrik has its map, and twice the map's file fits in
@@ -221,13 +222,30 @@ daemon starts it when Docker is enabled at boot. Under podman, `podman-restart.s
 and only containers whose policy is `restart: always`, which `compose.override.yaml` gives every
 service there. `setup.sh` enables that unit; under rootless podman it is a user unit, which runs at
 boot only for a user who lingers, and `setup.sh` enables lingering too when the system lets it, or
-names the command that does (`sudo loginctl enable-linger $USER`). Podman's bridge networks keep the
-machine's address as it was when their first container started, so under rootless podman `setup.sh`
-has the unit wait at boot for a default route, for a minute at most
-(`~/.config/systemd/user/podman-restart.service.d/ein.conf`): started without an address, the media
-service cannot reach EiN's files at `host.containers.internal`. A container stopped with
+names the command that does (`sudo loginctl enable-linger $USER`). A container stopped with
 `podman compose stop` starts again at the next boot; `podman compose down` removes it, and it stays
 down.
+
+`setup.sh` writes two files beside that unit, in `~/.config/systemd/user`, or `/etc/systemd/system`
+for root's podman:
+
+- `podman-restart.service.d/ein.conf` has the unit wait at boot for a default route, for a minute at
+  most. Rootless podman's bridge networks keep the machine's address as it was when their first
+  container started: without one, the media service cannot reach EiN's files at
+  `host.containers.internal`, and a port bound to the machine's own address does not open. It also
+  has a container that does not start leave the others alone: the unit would fail, and systemd end
+  the port forwarding of them all.
+- `ein-boot.service` runs after it. When the minute ran out, it waits on for a route, then gives the
+  bridge networks the address, stopping no container. EiN, whose network is its own, it restarts when
+  that took the address of another bridge on the machine, such as Docker's `docker0`: EiN would
+  answer on the machine's loopback alone. It tries the containers that did not start again, for some
+  ten minutes, and fails when one still does not. `journalctl --user -b -t ein-boot` has what it did,
+  and why a container did not start.
+
+An update from EiN runs `setup.sh` in the supervisor's container, which cannot write them. So a run on
+the machine keeps in `.boot-units`, in this folder, a hash of the text it wrote, and one the supervisor
+starts compares that with its own. When they differ, or there is none, it leaves `old` there, and
+Settings → Modules in EiN and `supervisor status` say to run `./setup.sh` here once.
 
 ## Modules
 
@@ -295,6 +313,23 @@ rootless podman it belongs to one of your subordinate ids: look into it with `po
 takes an empty folder, or one a database is in. A database already in the volume is not left
 behind: setup.sh says how to copy it over first. A copy of the folder is no backup while the
 database runs; `./setup.sh --backup` dumps it, wherever it is (above).
+
+## The renditions
+
+The thumbnails, playable videos and other renditions EiN makes from the originals are the folder
+`files-volatile` in the data folder. `--volatile-dir` names another folder for them, kept in `.env` as
+`EIN_VOLATILE_DIR`: on a machine with a small fast disk and a large slow one, the originals go on the
+large one and the renditions, which every view reads at random, on the fast one, beside the database.
+
+```bash
+./setup.sh --volatile-dir /srv/ssd/ein-volatile
+```
+
+It takes a folder of their own, outside the data folder, that you can write. Renditions made already
+are not left behind: setup.sh says how to copy them over first, and goes on once the folder holds
+them. `--volatile-dir` with the data folder's own `files-volatile` is the way back. A backup holds them
+wherever they are, and a restore on a new machine puts them in the data folder, unless given
+`--volatile-dir`.
 
 ## Settings
 
