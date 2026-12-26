@@ -125,6 +125,19 @@ until the dump is done. Put it on another disk, and on a timer of your own: the 
 [Your data](https://einhq.eu/docs/admin/data.html) has one, and how to copy the backups off the
 machine, encrypted.
 
+`--without-files` backs up what is not on the originals' disk: the database, the modules and `.env`, in
+minutes and without a pause. It is for a database on one SSD beside originals on a mirror
+(`--db-dir`), each night onto the mirror, in a folder of its own:
+
+```bash
+./setup.sh --backup /data/ein-backup --without-files --keep 14
+```
+
+It brings EiN back when the SSD is lost, not when the machine or the originals are. Its restore leaves the
+files in the data folder as they are, and is refused where there are none. What came or went after
+the dump then disagrees with the database: `restore-check`, in EiN's terminal, lists it, and with
+`--apply --to FOLDER` puts the files that came later in a folder.
+
 `--restore DIR` takes the newest backup in `DIR`, or the backup `DIR` is. Here, it replaces the
 database and the files of the installation with the backup's; on a new machine, in a fresh clone of
 this repository, it installs EiN from the backup, with `--data`, `--db-dir`, `--volatile-dir` and

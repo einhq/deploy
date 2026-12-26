@@ -39,9 +39,12 @@
 #   ./setup.sh --backup DIR       back up EiN into a new folder in DIR: the database, the files, the
 #                                 modules and .env; --keep N removes all but the newest N, and
 #                                 --with-renditions takes the renditions along, which EiN otherwise
-#                                 makes again after a restore
+#                                 makes again after a restore; --without-files leaves the originals out
+#                                 too, for a backup of what is not on their disk: the database, the
+#                                 modules and .env, while EiN runs on
 #   ./setup.sh --restore DIR      put a backup back, the newest in DIR or the one DIR is, and start EiN on it:
-#                                 here, replacing what this installation holds, or on a new machine
+#                                 here, replacing what this installation holds, or on a new machine; one
+#                                 --without-files goes onto a data folder whose files are still there
 #                                 (with --data, --db-dir, --volatile-dir and --engine, as at an install)
 #
 # The first run only, when it writes .env:
@@ -106,9 +109,9 @@ cd "$here"
 
 main() {
   local args=("$@") want_ems= want_llm= want_devices= nominatim= modules=() source= insecure= db_dir= volatile_dir= only= key=${EIN_SOURCE_KEY:-} options=0 unknown=
-  local http_port= ssh_port= bind= timezone= want_supervisor= updating= backup_dir= restore_dir= keep= with_renditions= name=
+  local http_port= ssh_port= bind= timezone= want_supervisor= updating= backup_dir= restore_dir= keep= with_renditions= without_files= name=
   core_version=
-  data_dir= want_engine=
+  data_dir= want_engine= files_left=
   while [ $# -gt 0 ]; do
     case $1 in
       --supervisor) want_supervisor=1 ;;
@@ -193,6 +196,7 @@ main() {
         shift
         ;;
       --with-renditions) with_renditions=1 ;;
+      --without-files) without_files=1 ;;
       --core-version)
         [ $# -ge 2 ] && [[ $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--core-version takes a release of EiN, such as 0.4.0"
         core_version=$2
@@ -225,12 +229,14 @@ main() {
     [ -z "$backup_dir" ] || [ -z "$restore_dir" ] || fail "--backup and --restore go one at a time"
   fi
   if [ -n "$backup_dir" ]; then
-    [ "$options" = "$((${keep:+1} + ${with_renditions:+1} + 1))" ] || fail "--backup takes --keep and --with-renditions beside it, and no other option"
-    backup "$backup_dir" "$keep" "$with_renditions"
+    [ "$options" = "$((${keep:+1} + ${with_renditions:+1} + ${without_files:+1} + 1))" ] ||
+      fail "--backup takes --keep and --with-renditions or --without-files beside it, and no other option"
+    [ -z "$with_renditions" ] || [ -z "$without_files" ] || fail "--with-renditions and --without-files exclude each other"
+    backup "$backup_dir" "$keep" "$with_renditions" "$without_files"
     return
   fi
   [ -z "$keep" ] || fail "--keep goes with --backup"
-  [ -z "$with_renditions" ] || fail "--with-renditions goes with --backup"
+  [ -z "$with_renditions$without_files" ] || fail "--with-renditions and --without-files go with --backup"
   if [ -n "$restore_dir" ]; then
     [ "$options" = "$((${data_dir:+1} + ${db_dir:+1} + ${volatile_dir:+1} + ${want_engine:+1} + 1))" ] ||
       fail "--restore takes --data, --db-dir, --volatile-dir and --engine beside it, and no other option"
@@ -372,6 +378,7 @@ main() {
   nominatim_report
   timezone_report
   core_version_note
+  [ -z "$files_left" ] || files_left_note
 }
 
 # One service fetched, built and restarted, the others left running: an update of EiN alone does not
@@ -2313,8 +2320,8 @@ copy_backed_up() {
 #
 #   ein.dump    the database, pg_dump's custom format, with the content EiN keeps in it
 #   env         .env, with the passwords nothing else keeps, and ems.keys beside it when there is one
-#   about       when, the moment its files and database are of (asof), from where, and the TimescaleDB
-#               version the dump loads into
+#   about       when, the moment its files and database are of (asof), from where, the TimescaleDB
+#               version the dump loads into, and without=files when the files were left out
 #   files …     the data folder's folders in BACKED_UP; the renditions, wherever they are, only when a
 #               third argument asks for them or the EiN here would not make them again
 #
@@ -2329,12 +2336,20 @@ copy_backed_up() {
 # starts, which waits for a dump in progress. Where the engine cannot pause it, EiN is stopped for
 # the whole dump. EiN writes its files in place and removes those it deleted, so the files are no
 # use with a database from another moment.
+#
+# With a fourth argument, the backup is without the files: the dump, .env and the modules, which may all
+# be on another disk than the originals. EiN runs on meanwhile, since the dump has a snapshot of its
+# own. The files are then of another moment than the dump, once it is restored onto them, which EiN's
+# restore-check looks through. Such backups are in a folder of their own: a whole one after them would
+# find no files to link to, and --keep would count them as whole.
 backup() {
-  local dir=$1 keep=$2 with_renditions=$3 stamp partial base db status=0 dump timescale asof needed names="${BACKED_UP[*]}"
+  local dir=$1 keep=$2 with_renditions=$3 without_files=$4 stamp partial base db status=0 dump timescale asof needed names="${BACKED_UP[*]}"
   [ -f .env ] || fail "there is no installation here to back up: $here has no .env"
   command -v rsync >/dev/null || fail "--backup copies the files with rsync, which is not installed here"
   pick_engine
   set -a && . ./.env && set +a
+  # The backup is often beside them, and would be on the system's disk while theirs is not mounted.
+  [ -z "$without_files" ] || stored_files_in "$EIN_DATA" || fail "there are no files in $EIN_DATA/files: is its disk mounted?"
   mkdir -p "$dir"
   dir=$(cd "$dir" && pwd)
   [[ $dir/ != "$EIN_DATA"/* ]] || fail "the backup goes outside the data folder, $EIN_DATA: $dir is in it"
@@ -2342,63 +2357,79 @@ backup() {
   db=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=db | head -1)
   [ -n "$db" ] || fail "the database is not running, and a backup dumps it: start EiN first, $engine compose up -d"
   timescale=$(db_query "$db" ein "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")
+  base=$(newest_backup "$dir" || true)
+  if [ -n "$base" ]; then
+    if [ -n "$without_files" ]; then
+      ! holds_files "$base" || fail "the backups in $dir have the files: give those --without-files a folder of their own"
+    else
+      holds_files "$base" || fail "the backups in $dir are without the files: give whole ones a folder of their own"
+    fi
+  fi
   # A run cut short leaves its folder, which is no backup.
   rm -rf "$dir"/.*.partial
   umask 077
   stamp=$(date +%Y-%m-%d-%H%M%S)
   partial=$dir/.$stamp.partial
-  base=$(newest_backup "$dir" || true)
   mkdir -m 700 "$partial"
-  held_core=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
-  if [ -n "$with_renditions" ]; then
-    [ -d "$(volatile_dir)" ] || fail "there are no renditions to take along: $(volatile_dir) is not there; is its disk mounted?"
+  if [ -n "$without_files" ]; then
+    if [ "$(stat -c %d "$(volatile_dir)" 2>/dev/null)" != "$(stat -c %d "$EIN_DATA/files")" ]; then
+      needed=$(renditions_needed "$(service_container core)" "$db")
+      [ -z "$needed" ] || echo "WARNING: the renditions are not in this backup, and would not all be made again if their disk is lost: $needed" >&2
+    fi
+    step "Dumping the database, while EiN runs"
+    asof=$(date -Iseconds)
+    dump_db "$db" "$partial/ein.dump" || fail "the database's dump failed, and $partial is no backup: the output above says why"
+    copy_backed_up "$EIN_DATA" "$partial" "$base" modules
+    # Again, for a module installed or updated while it was copied.
+    copy_backed_up "$EIN_DATA" "$partial" "$base" modules --delete
   else
-    needed=$(renditions_needed "$held_core" "$db")
-    if [ -z "$needed" ]; then
-      names=${names/files-volatile /}
-      echo "The renditions are left out: EiN makes them again after a restore (--with-renditions takes them along)"
+    held_core=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
+    if [ -n "$with_renditions" ]; then
+      [ -d "$(volatile_dir)" ] || fail "there are no renditions to take along: $(volatile_dir) is not there; is its disk mounted?"
     else
-      if [ -d "$(volatile_dir)" ]; then echo "The renditions are taken along: $needed"
-      else echo "WARNING: the renditions are not in this backup, and could not be made again after a restore: $(volatile_dir) is not there, and $needed" >&2; fi
+      needed=$(renditions_needed "$held_core" "$db")
+      if [ -z "$needed" ]; then
+        names=${names/files-volatile /}
+        echo "The renditions are left out: EiN makes them again after a restore (--with-renditions takes them along)"
+      else
+        if [ -d "$(volatile_dir)" ]; then echo "The renditions are taken along: $needed"
+        else echo "WARNING: the renditions are not in this backup, and could not be made again after a restore: $(volatile_dir) is not there, and $needed" >&2; fi
+      fi
     fi
-  fi
 
-  step "Copying the files, while EiN runs"
-  copy_backed_up "$EIN_DATA" "$partial" "$base" "$names"
-  held=
-  # Another, or one at all, by now: the first copy may take hours.
-  held_core=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
-  trap release_core EXIT
-  if [ -n "$held_core" ]; then
-    held_since=$SECONDS
-    if "$engine" pause "$held_core" >/dev/null 2>&1; then
-      held=paused
-      step "EiN is paused while what changed is copied and the database's dump begins"
-    else
-      step "EiN is stopped while what changed is copied and the database is dumped: $engine cannot pause it"
-      "$engine" stop -t 60 "$held_core" >/dev/null
-      held=stopped
+    step "Copying the files, while EiN runs"
+    copy_backed_up "$EIN_DATA" "$partial" "$base" "$names"
+    held=
+    # Another, or one at all, by now: the first copy may take hours.
+    held_core=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
+    trap release_core EXIT
+    if [ -n "$held_core" ]; then
+      held_since=$SECONDS
+      if "$engine" pause "$held_core" >/dev/null 2>&1; then
+        held=paused
+        step "EiN is paused while what changed is copied and the database's dump begins"
+      else
+        step "EiN is stopped while what changed is copied and the database is dumped: $engine cannot pause it"
+        "$engine" stop -t 60 "$held_core" >/dev/null
+        held=stopped
+      fi
     fi
-  fi
-  asof=$(date -Iseconds)
-  # old, which EiN only reads, is not looked through again.
-  copy_backed_up "$EIN_DATA" "$partial" "$base" "${names/old /}" --delete
-  # A lock EiN holds while it is paused would keep the dump waiting for good.
-  # TimescaleDB's own catalog has the circular foreign keys pg_dump warns of, which its restore steps
-  # take care of (restore_db).
-  "$engine" exec "$db" pg_dump -U ein -d ein -Fc --lock-wait-timeout=60s >"$partial/ein.dump" \
-    2> >(grep -v -e 'circular foreign-key constraints' -e '^pg_dump: \(detail: continuous_agg\|hint: \)' >&2) &
-  dump=$!
-  if [ "$held" = paused ]; then
-    dump_begun "$db" "$dump"
+    asof=$(date -Iseconds)
+    # old, which EiN only reads, is not looked through again.
+    copy_backed_up "$EIN_DATA" "$partial" "$base" "${names/old /}" --delete
+    dump_db "$db" "$partial/ein.dump" &
+    dump=$!
+    if [ "$held" = paused ]; then
+      dump_begun "$db" "$dump"
+      release_core
+      echo "EiN goes on after $((SECONDS - held_since)) seconds; the dump goes on beside it"
+    fi
+    wait "$dump" || status=$?
+    [ "$status" = 0 ] || fail "the database's dump failed, and $partial is no backup: the output above says why"
+    [ "$held" != stopped ] || echo "EiN starts again after $((SECONDS - held_since)) seconds"
     release_core
-    echo "EiN goes on after $((SECONDS - held_since)) seconds; the dump goes on beside it"
+    trap - EXIT
   fi
-  wait "$dump" || status=$?
-  [ "$status" = 0 ] || fail "the database's dump failed, and $partial is no backup: the output above says why"
-  [ "$held" != stopped ] || echo "EiN starts again after $((SECONDS - held_since)) seconds"
-  release_core
-  trap - EXIT
 
   install -m 600 .env "$partial/env"
   [ ! -f ems.keys ] || install -m 600 ems.keys "$partial/ems.keys"
@@ -2411,12 +2442,24 @@ backup() {
     echo "core=${EIN_CORE_VERSION:-$(git -C src/core log -1 --format=%h 2>/dev/null || true)}"
     echo "db=${EIN_DB_VERSION:-$(git -C src/db log -1 --format=%h 2>/dev/null || true)}"
     echo "timescaledb=$timescale"
+    [ -z "$without_files" ] || echo "without=files"
   } >"$partial/about"
   mv "$partial" "$dir/$stamp"
   ln -sfn "$stamp" "$dir/latest"
   echo "Backed up to $dir/$stamp, with a dump of $(numfmt --to=iec --suffix=B "$(stat -c %s "$dir/$stamp/ein.dump")")"
   [ -z "$keep" ] || prune_backups "$dir" "$keep"
 }
+
+# The database dumped into a file. A lock EiN holds while it is paused would keep the dump waiting for
+# good. TimescaleDB's own catalog has the circular foreign keys pg_dump warns of, which its restore
+# steps take care of (restore_db).
+dump_db() {
+  "$engine" exec "$1" pg_dump -U ein -d ein -Fc --lock-wait-timeout=60s >"$2" \
+    2> >(grep -v -e 'circular foreign-key constraints' -e '^pg_dump: \(detail: continuous_agg\|hint: \)' >&2)
+}
+
+# Whether a backup has the originals, which one made --without-files says it has not.
+holds_files() { ! grep -qx 'without=files' "$1/about"; }
 
 # EiN going on after a backup held it: unpaused, or started and answering again.
 release_core() {
@@ -2465,6 +2508,9 @@ prune_backups() {
 # next. On a new machine, --data, --db-dir and --volatile-dir name the folders, as at an install; an
 # installation here keeps its own, and its engine. The backup's database password does not matter: the
 # database gets the one of .env.
+#
+# A backup without the files leaves those in the data folder as they are, and is refused where there
+# are none: the database alone would show every picture and open none.
 restore() {
   local backup data db_dir=$2 volatile=$3 name id kept=()
   backup=$(newest_backup "$1") || fail "$1 holds no backup made by setup.sh --backup: no ein.dump, env and about in it or in its latest"
@@ -2473,6 +2519,7 @@ restore() {
   if [ -f .env ]; then
     [ -z "$data_dir$db_dir$volatile" ] ||
       fail "--data, --db-dir and --volatile-dir are for a new machine: the installation here keeps its folders, $(sed -n 's/^EIN_DATA=//p' .env)"
+    needs_files "$backup" "$(sed -n 's/^EIN_DATA=//p' .env | tail -1)"
     for name in EIN_DATA EIN_DB_DIR EIN_VOLATILE_DIR EIN_NOMINATIM_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU; do
       ! grep -q "^$name=" .env || kept+=("$(grep -m1 "^$name=" .env)")
     done
@@ -2481,6 +2528,7 @@ restore() {
     [ -z "$id" ] || { echo "Stopping EiN"; "$engine" stop -t 60 "$id" >/dev/null; "$engine" rm "$id" >/dev/null; }
   else
     data=${data_dir:-$here/data}
+    needs_files "$backup" "$data"
     mkdir -p "$data"
     data=$(cd "$data" && pwd)
     db_dir=${db_dir:-$data/db}
@@ -2503,16 +2551,47 @@ restore() {
   if [ -f "$backup/ems.keys" ]; then install -m 600 "$backup/ems.keys" ems.keys; else rm -f ems.keys; fi
   load_env
   data_folders
-  echo "Copying the files into $EIN_DATA"
-  copy_backed_up "$backup" "$EIN_DATA" "" "${BACKED_UP[*]}" --delete
+  if holds_files "$backup"; then
+    echo "Copying the files into $EIN_DATA"
+    copy_backed_up "$backup" "$EIN_DATA" "" "${BACKED_UP[*]}" --delete
+  else
+    echo "The backup is without the files: those in $EIN_DATA stay as they are, and only the modules are copied there"
+    copy_backed_up "$backup" "$EIN_DATA" "" modules --delete
+  fi
   renditions_as_of "$backup"
   if [ "$(id -u)" = 0 ] && [ "$EIN_USER" != 0:0 ]; then
     for name in "${BACKED_UP[@]}"; do chown -R "$EIN_USER" "$(folder_in "$EIN_DATA" "$name")/"; done
   fi
   mkdir -p "$EIN_DATA/restore"
   cp "$backup/ein.dump" "$backup/about" "$EIN_DATA/restore/"
-  echo "The files are back; setup.sh now starts EiN on the backup's database"
+  echo "setup.sh now starts EiN on the backup's database$(holds_files "$backup" || echo "; once it runs, restore-check in its terminal compares the files with it")"
   exec "$here/setup.sh"
+}
+
+# Refuses a backup without the files for a data folder that has none, such as one whose disk is not
+# mounted.
+needs_files() {
+  holds_files "$1" && return
+  stored_files_in "$2" ||
+    fail "this backup is without the files, and goes onto a data folder that still has them: there are none in $2/files. Is its disk mounted? $(
+      if [ -f .env ]; then echo "EIN_DATA in $here/.env names the folder"; else echo "--data names the folder"; fi)"
+}
+
+# Whether a data folder has a stored file: each is in a folder named by the last two characters of its name.
+stored_files_in() { [ -n "$(cd "$1/files" 2>/dev/null && find . -mindepth 2 -maxdepth 2 -path './??/*' ! -type d -print -quit)" ]; }
+
+# What is left to do after a restore onto files that are not of the database's moment.
+files_left_note() {
+  local core
+  core=$(service_container core)
+  echo
+  echo "The files are as they were, and the database is of $files_left. What was in the trash then is there again, its days counted from now."
+  echo "What came or went in between does not agree:"
+  if "$engine" exec "$core" test -f /app/src/managers/exec/commands/vfs/restore-check.ts >/dev/null 2>&1; then
+    echo "restore-check, in EiN's terminal as an administrator, lists it, and with --apply --to FOLDER puts the files that came later there"
+  else
+    echo "update EiN with ./setup.sh, then restore-check, in EiN's terminal as an administrator, lists it"
+  fi
 }
 
 # The renditions here made to go with a backup's database. A backup without them leaves those from
@@ -2561,6 +2640,12 @@ restore_db() {
   [ "$status" = 0 ] || fail "the backup's database did not load: pg_restore's output above says why. ./setup.sh tries again"
   printf '%s\n' "ALTER ROLE ein PASSWORD :'password';" |
     "$engine" exec -i "$db" psql -X -q -v ON_ERROR_STOP=1 -v "password=$POSTGRES_PASSWORD" -U ein -d postgres
+  if ! holds_files "$EIN_DATA/restore"; then
+    files_left=$(sed -n 's/^asof=//p' "$EIN_DATA/restore/about")
+    # EiN empties the trash of what has been there for a month as it starts, and what was taken out of it
+    # after the dump is in it again, with its only bytes: its time there begins anew.
+    db_query "$db" ein "UPDATE root_nodes_attr SET attributes = jsonb_set(attributes, '{trashedAt}', to_jsonb(to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))) WHERE attributes ? 'trashedAt'" >/dev/null
+  fi
   rm -rf "$EIN_DATA/restore"
   # A dump has no planner statistics, and autovacuum may have analyzed a table before the restore made
   # its indexes and statistics objects: it would come round for those only when a tenth of it changed.
