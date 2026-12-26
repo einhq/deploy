@@ -37,7 +37,9 @@
 #                                 volumes (default: ein): a second installation on this machine takes
 #                                 another; given to an installation, it renames it
 #   ./setup.sh --backup DIR       back up EiN into a new folder in DIR: the database, the files, the
-#                                 renditions, the modules and .env; --keep N removes all but the newest N
+#                                 modules and .env; --keep N removes all but the newest N, and
+#                                 --with-renditions takes the renditions along, which EiN otherwise
+#                                 makes again after a restore
 #   ./setup.sh --restore DIR      put a backup back, the newest in DIR or the one DIR is, and start EiN on it:
 #                                 here, replacing what this installation holds, or on a new machine
 #                                 (with --data, --db-dir, --volatile-dir and --engine, as at an install)
@@ -104,7 +106,7 @@ cd "$here"
 
 main() {
   local args=("$@") want_ems= want_llm= want_devices= nominatim= modules=() source= insecure= db_dir= volatile_dir= only= key=${EIN_SOURCE_KEY:-} options=0 unknown=
-  local http_port= ssh_port= bind= timezone= want_supervisor= updating= backup_dir= restore_dir= keep= name=
+  local http_port= ssh_port= bind= timezone= want_supervisor= updating= backup_dir= restore_dir= keep= with_renditions= name=
   core_version=
   data_dir= want_engine=
   while [ $# -gt 0 ]; do
@@ -190,6 +192,7 @@ main() {
         keep=$2
         shift
         ;;
+      --with-renditions) with_renditions=1 ;;
       --core-version)
         [ $# -ge 2 ] && [[ $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "--core-version takes a release of EiN, such as 0.4.0"
         core_version=$2
@@ -222,11 +225,12 @@ main() {
     [ -z "$backup_dir" ] || [ -z "$restore_dir" ] || fail "--backup and --restore go one at a time"
   fi
   if [ -n "$backup_dir" ]; then
-    [ "$options" = "$((${keep:+1} + 1))" ] || fail "--backup takes --keep beside it, and no other option"
-    backup "$backup_dir" "$keep"
+    [ "$options" = "$((${keep:+1} + ${with_renditions:+1} + 1))" ] || fail "--backup takes --keep and --with-renditions beside it, and no other option"
+    backup "$backup_dir" "$keep" "$with_renditions"
     return
   fi
   [ -z "$keep" ] || fail "--keep goes with --backup"
+  [ -z "$with_renditions" ] || fail "--with-renditions goes with --backup"
   if [ -n "$restore_dir" ]; then
     [ "$options" = "$((${data_dir:+1} + ${db_dir:+1} + ${volatile_dir:+1} + ${want_engine:+1} + 1))" ] ||
       fail "--restore takes --data, --db-dir, --volatile-dir and --engine beside it, and no other option"
@@ -349,8 +353,9 @@ main() {
     local recreate=() id
     [ -z "$("$engine" ps -aq --filter "label=com.docker.compose.project=$project")" ] || recreate=(--force-recreate)
     if restoring; then
+      # Removed, so that nothing starts EiN on a database loaded halfway.
       id=$(service_container core)
-      [ -z "$id" ] || "$engine" stop -t 60 "$id" >/dev/null
+      [ -z "$id" ] || { "$engine" stop -t 60 "$id" >/dev/null; "$engine" rm "$id" >/dev/null; }
       compose up -d db
       restore_db
     fi
@@ -2052,8 +2057,12 @@ wait_for_ein() {
 # a disk or a port may be late too. Only those, so one stopped by hand meanwhile stays down. What it
 # starts runs in scopes of its own, since the rest of a service ends with it, and logs as ein-boot
 # from there.
-# Sets restart and boot, the caller's, to the text of the two. Takes what systemctl needs to reach
-# the units: --user, or nothing for root's.
+# ein-restart.service then goes on for as long as the machine runs, with ein-restart.sh beside it. When a
+# container dies, podman makes its network again and tries once: under rootless podman the pasta it had
+# may still hold its port, which fails that, and podman leaves the container down. It does not try at all
+# when a container that one depends on is down. The script finds what podman left so by its events.
+# Sets restart, boot, crash and script, the caller's, to the text of the four. Takes what systemctl needs
+# to reach the units: --user, or nothing for root's.
 boot_unit_texts() {
   local scope=("$@")
   restart="# Written by EiN's setup.sh: the containers start once the machine has its network address, and
@@ -2094,31 +2103,98 @@ for wait in 5 10 20 40 80 160 300 0; do \\
   sleep \$\$wait; \\
 done; \\
 echo \"gave up on the containers that do not start; podman ps -a shows them\" >&2; exit 1'"
+  crash="# Written by EiN's setup.sh: starts a container that died and that podman could not restart.
+[Unit]
+Description=Start the containers that podman could not restart after they died
+After=podman-restart.service
+
+[Service]
+SyslogIdentifier=ein-restart
+Restart=always
+RestartSec=15
+ExecStart=/usr/bin/env bash \"%E/systemd/$([ $# != 0 ] && echo user || echo system)/ein-restart.sh\" ${scope[*]}
+
+[Install]
+WantedBy=podman-restart.service"
+  script=$(cat <<'EOF'
+# Written by EiN's setup.sh, for ein-restart.service: starts a container that died and that podman could
+# not restart. Takes what systemd-run needs to reach the user's systemd: --user, or nothing for root.
+#
+# Podman's last event of such a container, in the ten minutes it is tried for, is a restart without a
+# start after it, or its death, when podman did not try. One stopped by hand has a cleanup after its
+# death, which may take a moment, so a death counts at the second look. Stopped by hand when it was down
+# already it has no new event, but podman 4.8 and later say so. While setup.sh runs in the
+# installation's folder, which it locks, the container is left to it, and the ten minutes begin after.
+# A container that depends on another waits until that one runs: stopped by hand, it is not started.
+declare -A last until
+while sleep 15; do
+  for id in $(podman ps -aq --filter restart-policy=always --filter status=created --filter status=exited); do
+    before=${last[$id]:-}
+    last[$id]=$(podman events --stream=false --since 10m --filter "container=$id" --filter event=restart \
+      --filter event=start --filter event=died --filter event=cleanup --format '{{.Status}}' | tail -n 1)
+    case ${last[$id]} in
+      restart) ;;
+      died) [ "$before" = died ] || continue ;;
+      '') [ "$SECONDS" -lt "${until[$id]:-0}" ] || continue ;;
+      *) unset "until[$id]"; continue ;;
+    esac
+    # A restart by hand that failed ends in a death too, and podman says stopped by hand of it.
+    [ "${last[$id]}" = died ] || [ "$(podman inspect --format '{{.State.StoppedByUser}}' "$id" 2>/dev/null)" != true ] || continue
+    folder=$(podman inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$id") || continue
+    if [ -d "$folder" ] && ! flock -n "$folder" true; then
+      until[$id]=$((SECONDS + 600))
+      continue
+    fi
+    needs=$(podman inspect --format '{{range .Dependencies}}{{.}} {{end}}' "$id") || continue
+    for needed in $needs; do
+      [ "$(podman inspect --format '{{.State.Running}}' "$needed")" = true ] || continue 2
+    done
+    echo "starting what podman could not restart: $(podman inspect --format '{{.Name}}' "$id")"
+    # In a scope of its own, since the container's port forwarding would end with this service, and
+    # under the lock, which -o keeps from the container's monitor.
+    start=(systemd-run "$@" --scope --quiet podman start "$id")
+    if [ -d "$folder" ]; then flock -n -o "$folder" "${start[@]}"; else "${start[@]}"; fi
+  done
+done
+EOF
+)
 }
 
-# Which text of the two this setup.sh writes, whoever's units they are.
+# Which text of the four this setup.sh writes, whoever's units they are.
 boot_units_version() {
-  local restart boot
+  local restart boot crash script
   boot_unit_texts --user
-  printf '%s\n' "$restart" "$boot" | sha256sum | cut -c1-16
+  printf '%s\n' "$restart" "$boot" "$crash" "$script" | sha256sum | cut -c1-16
 }
 
-# Writes the two where they are missing or another setup.sh's, and keeps in .boot-units, in this
-# folder, which text they have: the supervisor's runs, in a container, see nothing else of them.
+# Writes the four where they are missing or another setup.sh's, has ein-restart.service run from now
+# on and at boot, and keeps in .boot-units, in this folder, which text they have: the supervisor's runs, in a
+# container, see nothing else of them.
 boot_units() {
-  local units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user restart boot
+  local units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user restart boot crash script
   [ $# != 0 ] || units=/etc/systemd/system
   boot_unit_texts "$@"
   if [ "$(cat "$units/podman-restart.service.d/ein.conf" 2>/dev/null)" != "$restart" ] ||
-    [ "$(cat "$units/ein-boot.service" 2>/dev/null)" != "$boot" ]; then
+    [ "$(cat "$units/ein-boot.service" 2>/dev/null)" != "$boot" ] ||
+    [ "$(cat "$units/ein-restart.service" 2>/dev/null)" != "$crash" ] ||
+    [ "$(cat "$units/ein-restart.sh" 2>/dev/null)" != "$script" ]; then
     if ! { mkdir -p "$units/podman-restart.service.d" 2>/dev/null &&
       echo "$boot" 2>/dev/null >"$units/ein-boot.service" &&
+      echo "$crash" 2>/dev/null >"$units/ein-restart.service" &&
+      echo "$script" 2>/dev/null >"$units/ein-restart.sh" &&
       echo "$restart" 2>/dev/null >"$units/podman-restart.service.d/ein.conf"; }; then
-      echo "podman-restart.service does not wait at boot for the machine's network address, nor is a container that does not start retried: $units could not be written" >&2
+      echo "podman-restart.service does not wait at boot for the machine's network address, nor is a container that does not start, or that podman cannot restart after a crash, tried again: $units could not be written" >&2
       return 0
     fi
     systemctl "$@" daemon-reload 2>/dev/null || true
+    systemctl "$@" stop ein-restart.service 2>/dev/null || true
     echo "podman-restart.service waits at boot for the machine's network address, and ein-boot.service retries a container that does not start"
+    echo "ein-restart.service starts a container that podman could not restart after a crash"
+  fi
+  if ! systemctl "$@" enable --now ein-restart.service >/dev/null 2>&1; then
+    echo "ein-restart.service does not run, and EiN may stay down after a crash: systemctl${*:+ $*} status ein-restart.service says why" >&2
+    echo old >.boot-units
+    return 0
   fi
   boot_units_version >.boot-units
 }
@@ -2129,7 +2205,7 @@ boot_units() {
 check_boot_units() {
   [ "$engine" = podman ] && [ "$(cat .boot-units 2>/dev/null)" != "$(boot_units_version)" ] || return 0
   echo old >.boot-units
-  echo "The files that start EiN at boot may be missing or old: run $here/setup.sh once on the machine itself"
+  echo "The files that start EiN at boot and after a crash may be missing or old: run $here/setup.sh once on the machine itself"
 }
 
 # Whether EiN starts again when the machine does, made so where this user may, and what it takes
@@ -2159,7 +2235,7 @@ after_reboot() {
         todo+=("sudo loginctl enable-linger $user")
       fi
     fi
-    ! systemctl "${scope[@]}" is-enabled --quiet podman-restart.service 2>/dev/null || boot_units "${scope[@]}"
+    [ ! -d /run/systemd/system ] || ! systemctl "${scope[@]}" is-enabled --quiet podman-restart.service 2>/dev/null || boot_units "${scope[@]}"
   fi
   if [ ${#todo[@]} = 0 ]; then
     echo "EiN starts again when the machine does."
@@ -2170,13 +2246,48 @@ after_reboot() {
   fi
 }
 
-# The folders of the data folder a backup holds: the originals, the renditions, the originals of an
+# The folders of the data folder a backup can hold: the originals, the renditions, the originals of an
 # older installation that files links to, and the modules, whose folder is the list of what is
-# installed. The database's folder is in it as a dump; the model is downloaded again, Nominatim's map
+# installed. The renditions are in one only when asked for, or when the EiN here does not make lost
+# ones again (renditions_needed). The database's folder is in it as a dump; the model is downloaded again, Nominatim's map
 # imported again, and the rest made again. In files, albums is the Album folders module's, second
 # names for the originals that it makes again, and in modules what an install left half done.
 BACKED_UP=(files files-volatile old modules)
 backed_up_rsync() { rsync -a --numeric-ids --exclude=/albums --exclude='/.staging-*' --exclude='/.replaced-*' "$@"; }
+
+# Why the EiN here could not make the renditions again after a restore, and nothing when it could:
+# it needs a media service to make them, a core whose service volatile-check finds those whose bytes
+# are gone, modules that make them again, each by a file of its own, and nothing else in their folder.
+# Takes the containers of the core and of the database.
+renditions_needed() {
+  local core=$1 db=$2 module strays
+  # The media service makes them, here or on another machine.
+  [ "${EIN_EMS:-0}" = 1 ] || [ -n "${CFG_EMS_URL:-}" ] || { echo "there is no media service here to make them"; return; }
+  [ -n "$core" ] || { echo "EiN is not running, so whether it could is not known"; return; }
+  "$engine" exec "$core" test -d /app/src/builtin/core/services/volatile-check >/dev/null 2>&1 || { echo "this release of EiN does not make lost ones again"; return; }
+  for module in media/lib/restored-version.ts archive/bin/face-crops-scan documents/pipelines/document-searchable-lost.yaml; do
+    [ ! -d "$EIN_DATA/modules/${module%%/*}" ] || [ -f "$EIN_DATA/modules/$module" ] || { echo "this release of the module ${module%%/*} does not make lost ones again"; return; }
+  done
+  strays=$(stray_renditions "$db") || { echo "what else is in their folder could not be asked of the database"; return; }
+  [ "$strays" = 0 ] || {
+    echo -n "their folder has files that nothing makes again, $strays copied or moved away from the file they were made from"
+    ! "$engine" exec "$core" test -f /app/src/managers/exec/commands/vfs/tier-repair.ts >/dev/null 2>&1 || echo -n "; tier-repair --apply in EiN's terminal puts them with your originals"
+    echo
+  }
+}
+
+# How many files made from another are not below it, as a rendition is: one a user moved, or a copy
+# from before copies were put with the originals. A file's tier says where it is, and without one it
+# is with the renditions, or may be, as a copied version's bytes.
+stray_renditions() {
+  db_query "$1" ein "SELECT count(*) FROM root_nodes n JOIN root_nodes_attr a ON a.node_id = n.id
+    WHERE n.type = 'file' AND n.tier IS NULL AND a.attributes ? 'sourceId' AND NOT EXISTS (
+      WITH RECURSIVE above(id, depth) AS (
+        SELECT parent_id, 1 FROM root_nodes_lnk WHERE child_id = n.id
+        UNION SELECT l.parent_id, depth + 1 FROM above JOIN root_nodes_lnk l ON l.child_id = above.id
+          WHERE depth < 16 AND above.id <> a.attributes->>'sourceId'
+      ) SELECT 1 FROM above WHERE id = a.attributes->>'sourceId')"
+}
 
 # The folders named of those a backup holds copied from one folder to another, a folder of each name
 # in both (folder_in), with rsync's options given; a file the same in the folder of that name in the
@@ -2202,8 +2313,10 @@ copy_backed_up() {
 #
 #   ein.dump    the database, pg_dump's custom format, with the content EiN keeps in it
 #   env         .env, with the passwords nothing else keeps, and ems.keys beside it when there is one
-#   about       when, from where, and the TimescaleDB version the dump loads into
-#   files …     the data folder's folders in BACKED_UP, the renditions wherever they are
+#   about       when, the moment its files and database are of (asof), from where, and the TimescaleDB
+#               version the dump loads into
+#   files …     the data folder's folders in BACKED_UP; the renditions, wherever they are, only when a
+#               third argument asks for them or the EiN here would not make them again
 #
 # A file the backup before it holds unchanged is a hard link to it there, so each backup takes the
 # room of what changed, while each is whole by itself; --keep N removes all but the newest N. A
@@ -2217,7 +2330,7 @@ copy_backed_up() {
 # the whole dump. EiN writes its files in place and removes those it deleted, so the files are no
 # use with a database from another moment.
 backup() {
-  local dir=$1 keep=$2 stamp partial base db status=0 dump timescale
+  local dir=$1 keep=$2 with_renditions=$3 stamp partial base db status=0 dump timescale asof needed names="${BACKED_UP[*]}"
   [ -f .env ] || fail "there is no installation here to back up: $here has no .env"
   command -v rsync >/dev/null || fail "--backup copies the files with rsync, which is not installed here"
   pick_engine
@@ -2236,11 +2349,25 @@ backup() {
   partial=$dir/.$stamp.partial
   base=$(newest_backup "$dir" || true)
   mkdir -m 700 "$partial"
+  held_core=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
+  if [ -n "$with_renditions" ]; then
+    [ -d "$(volatile_dir)" ] || fail "there are no renditions to take along: $(volatile_dir) is not there; is its disk mounted?"
+  else
+    needed=$(renditions_needed "$held_core" "$db")
+    if [ -z "$needed" ]; then
+      names=${names/files-volatile /}
+      echo "The renditions are left out: EiN makes them again after a restore (--with-renditions takes them along)"
+    else
+      if [ -d "$(volatile_dir)" ]; then echo "The renditions are taken along: $needed"
+      else echo "WARNING: the renditions are not in this backup, and could not be made again after a restore: $(volatile_dir) is not there, and $needed" >&2; fi
+    fi
+  fi
 
   step "Copying the files, while EiN runs"
-  copy_backed_up "$EIN_DATA" "$partial" "$base" "${BACKED_UP[*]}"
-  held_core=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
+  copy_backed_up "$EIN_DATA" "$partial" "$base" "$names"
   held=
+  # Another, or one at all, by now: the first copy may take hours.
+  held_core=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
   trap release_core EXIT
   if [ -n "$held_core" ]; then
     held_since=$SECONDS
@@ -2253,8 +2380,9 @@ backup() {
       held=stopped
     fi
   fi
+  asof=$(date -Iseconds)
   # old, which EiN only reads, is not looked through again.
-  copy_backed_up "$EIN_DATA" "$partial" "$base" "files files-volatile modules" --delete
+  copy_backed_up "$EIN_DATA" "$partial" "$base" "${names/old /}" --delete
   # A lock EiN holds while it is paused would keep the dump waiting for good.
   # TimescaleDB's own catalog has the circular foreign keys pg_dump warns of, which its restore steps
   # take care of (restore_db).
@@ -2276,6 +2404,7 @@ backup() {
   [ ! -f ems.keys ] || install -m 600 ems.keys "$partial/ems.keys"
   {
     echo "date=$(date -Iseconds)"
+    echo "asof=$asof"
     echo "host=$(machine_name)"
     echo "deploy=$here"
     echo "data=$EIN_DATA"
@@ -2347,8 +2476,9 @@ restore() {
     for name in EIN_DATA EIN_DB_DIR EIN_VOLATILE_DIR EIN_NOMINATIM_DIR EIN_ENGINE EIN_HOSTNAME EIN_USER EIN_GPU; do
       ! grep -q "^$name=" .env || kept+=("$(grep -m1 "^$name=" .env)")
     done
-    id=$("$engine" ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=core | head -1)
-    [ -z "$id" ] || { echo "Stopping EiN"; "$engine" stop -t 60 "$id" >/dev/null; }
+    # Removed, so that neither a boot nor ein-restart.service starts EiN on what a restore cut short left.
+    id=$(service_container core)
+    [ -z "$id" ] || { echo "Stopping EiN"; "$engine" stop -t 60 "$id" >/dev/null; "$engine" rm "$id" >/dev/null; }
   else
     data=${data_dir:-$here/data}
     mkdir -p "$data"
@@ -2375,6 +2505,7 @@ restore() {
   data_folders
   echo "Copying the files into $EIN_DATA"
   copy_backed_up "$backup" "$EIN_DATA" "" "${BACKED_UP[*]}" --delete
+  renditions_as_of "$backup"
   if [ "$(id -u)" = 0 ] && [ "$EIN_USER" != 0:0 ]; then
     for name in "${BACKED_UP[@]}"; do chown -R "$EIN_USER" "$(folder_in "$EIN_DATA" "$name")/"; done
   fi
@@ -2382,6 +2513,26 @@ restore() {
   cp "$backup/ein.dump" "$backup/about" "$EIN_DATA/restore/"
   echo "The files are back; setup.sh now starts EiN on the backup's database"
   exec "$here/setup.sh"
+}
+
+# The renditions here made to go with a backup's database. A backup without them leaves those from
+# before it, which are its own or, on another installation, only take room, and removes the later ones,
+# which its database does not know of. Without the record of its last check, EiN looks for the lost ones
+# as it starts, and makes them again: the record goes first, so that it also does after a run cut short.
+renditions_as_of() {
+  local backup=$1 asof folder bucket
+  folder=$(volatile_dir)
+  rm -f "$folder/.ein-checked"
+  [ ! -d "$backup/files-volatile" ] || return 0
+  asof=$(sed -n 's/^asof=//p' "$backup/about")
+  [ -n "$asof" ] || asof=$(sed -n 's/^date=//p' "$backup/about")
+  if [ -n "$asof" ]; then
+    # In their folders by the last two characters of the name, so nothing else of a disk whose root this is.
+    for bucket in "$folder"/??/; do
+      [ ! -d "$bucket" ] || find "$bucket" ! -type d -newermt "$asof" -delete
+    done
+  fi
+  echo "The backup holds no renditions: those here from before it stay, and EiN makes the rest again once it runs, which can take as long as the first time"
 }
 
 # Whether a restore waits for its database to be loaded: the dump restore put in the data folder.

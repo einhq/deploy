@@ -584,7 +584,7 @@ def schedule():
 
 def by_hand():
     """What only setup.sh run on the machine itself can do, as the command and why; None when there is
-    nothing. A job cannot write the units that start EiN at boot under podman, and leaves `old` in
+    nothing. A job cannot write the units that start EiN at boot and after a crash under podman, and leaves `old` in
     .boot-units when they are not those of its setup.sh (check_boot_units there)."""
     try:
         if (DEPLOY / '.boot-units').read_text().strip() != 'old':
@@ -593,8 +593,8 @@ def by_hand():
         return None
     return {
         'command': shlex.quote(f'{DEPLOY}/setup.sh'),
-        'why': 'The files that start EiN when the machine boots may be missing or from an older release, and an update from EiN cannot write them. Without them, '
-        'EiN may be out of reach after the machine restarts, or its media service without its files. The run updates EiN too, which is away for a minute or two meanwhile.',
+        'why': 'The files that start EiN when the machine boots, or after a crash, may be missing or from an older release, and an update from EiN cannot write them. '
+        'Without them, EiN may stay down after a crash, or be out of reach after the machine restarts, or its media service without its files. The run updates EiN too, which is away for a minute or two meanwhile.',
     }
 
 

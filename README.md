@@ -108,8 +108,13 @@ and removes the images they named.
 
 A backup is a folder named by the time it began, such as `2026-11-26-033000`, beside `latest`, which
 points at the newest: the database as a dump (`ein.dump`), `.env` and `ems.keys` (`env`), and of the
-data folder `files`, `files-volatile` (the renditions, wherever `EIN_VOLATILE_DIR` has them), `old`
-and `modules`. A file the backup before holds unchanged is a hard link to it there, so a backup takes
+data folder `files`, `old` and `modules`. The renditions are left out: after a restore EiN finds that
+they are gone and makes them again, which takes as long as making them did the first time.
+`--with-renditions` takes them along (`files-volatile`, wherever `EIN_VOLATILE_DIR` has them), and so
+does a backup when EiN could not make them again, and `setup.sh` says why: it is not running, has no
+media service, is, or has a module, from before it could do that, or something in their folder is made by
+nothing, such as a rendition moved away from its file. Not made again are those of a folder whose processing no longer asks
+for renditions, and of an original the media service cannot read. A file the backup before holds unchanged is a hard link to it there, so a backup takes
 the room of what changed while each is whole on its own; `--keep N` removes all but the newest N. The model, Nominatim's map,
 `src/` and `compose.override.yaml` are made again, and with the Album folders module its folders in
 `files/albums`. It needs `rsync`, and it backs up a running EiN: the files are copied while EiN runs,
@@ -126,7 +131,10 @@ this repository, it installs EiN from the backup, with `--data`, `--db-dir`, `--
 `--engine` as at an install. It puts back `.env` with this machine's own settings in it, copies the
 files into the data folder, and runs `setup.sh`, which loads the dump into the database before EiN starts on it, keeping
 the database at the release the backup names, since a dump loads only into the TimescaleDB it was
-made with. A run cut short is finished by `./setup.sh`.
+made with. A run cut short while it copies the files is run again, `--restore` and all but for
+`--data`, `--db-dir` and `--volatile-dir`, which `.env` has by then; one cut short after
+that is finished by `./setup.sh`. From a backup without the renditions, those here from before the backup
+stay, and the rest are made again.
 
 ## The supervisor
 
@@ -226,7 +234,7 @@ names the command that does (`sudo loginctl enable-linger $USER`). A container s
 `podman compose stop` starts again at the next boot; `podman compose down` removes it, and it stays
 down.
 
-`setup.sh` writes two files beside that unit, in `~/.config/systemd/user`, or `/etc/systemd/system`
+`setup.sh` writes four files beside that unit, in `~/.config/systemd/user`, or `/etc/systemd/system`
 for root's podman:
 
 - `podman-restart.service.d/ein.conf` has the unit wait at boot for a default route, for a minute at
@@ -241,6 +249,12 @@ for root's podman:
   answer on the machine's loopback alone. It tries the containers that did not start again, for some
   ten minutes, and fails when one still does not. `journalctl --user -b -t ein-boot` has what it did,
   and why a container did not start.
+- `ein-restart.service`, with `ein-restart.sh`, runs all the time, and starts a container that died and
+  that podman could not restart. Podman tries once, at once, and under rootless podman the old `pasta`
+  may still hold EiN's port then, which leaves the container down. The script looks every 15 seconds,
+  and tries for ten minutes. A container stopped by hand stays down (under podman before 4.8, one that was running). While a `setup.sh` runs
+  in the installation's folder its containers are left to that, and tried after it.
+  `journalctl --user -t ein-restart` has what it started.
 
 An update from EiN runs `setup.sh` in the supervisor's container, which cannot write them. So a run on
 the machine keeps in `.boot-units`, in this folder, a hash of the text it wrote, and one the supervisor
@@ -327,9 +341,9 @@ large one and the renditions, which every view reads at random, on the fast one,
 
 It takes a folder of their own, outside the data folder, that you can write. Renditions made already
 are not left behind: setup.sh says how to copy them over first, and goes on once the folder holds
-them. `--volatile-dir` with the data folder's own `files-volatile` is the way back. A backup holds them
-wherever they are, and a restore on a new machine puts them in the data folder, unless given
-`--volatile-dir`.
+them. `--volatile-dir` with the data folder's own `files-volatile` is the way back. A restore on a new
+machine has them in the data folder, unless given `--volatile-dir`. Their disk has to be mounted
+before EiN starts: EiN makes the renditions it finds gone again, until it finds them back.
 
 ## Settings
 
